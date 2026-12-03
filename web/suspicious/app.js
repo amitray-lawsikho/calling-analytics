@@ -39,7 +39,7 @@ function preset(p) {
     case "lastweek": { const mon = addDays(t, -((D(t).getUTCDay() + 6) % 7) - 7); return [mon, addDays(mon, 6)]; }
     case "month": return [ms, t];
     case "lastmonth": { const e = addDays(ms, -1); return [e.slice(0, 8) + "01", e]; }
-    default: return [S.meta?.min_date || addDays(t, -59), t];
+    default: return [S.meta?.min_date || addDays(t, -29), t];
   }
 }
 
@@ -221,7 +221,7 @@ async function pageGlossary() {
     <ul class="gl-list">
       <li><b>Acefone ring time is approximate.</b> Acefone doesn't report the customer's ring time separately, so for unanswered calls the page uses the whole call duration. That makes Acefone low-ring counts a little lower than MCube's.</li>
       <li><b>Low-ring cuts and Executive Busy are only counts.</b> They don't come with recordings, because no conversation took place.</li>
-      <li><b>Data updates with every Calling Analytics refresh</b>, and 60 days are kept. If the database ever passes 460 MB, All Call Recordings switches to the last 30 days and stays there (suspicious calls keep 60 days); the page then says so under its title.</li>
+      <li><b>Data updates with every Calling Analytics refresh</b>, and the last 30 days are kept, for both suspicious calls and All Call Recordings.</li>
     </ul>
   </div></section>`;
 }
