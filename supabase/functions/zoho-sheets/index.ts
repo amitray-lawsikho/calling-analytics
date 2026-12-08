@@ -160,21 +160,56 @@ async function accessToken() {
             on conflict (k) do update set v = excluded.v, updated_at = now()`;
   return j.access_token as string;
 }
-async function zohoCall(resource: string, params: Record<string, string>) {
-  for (let i = 0; i < 4; i++) {
+async function zohoCall(resource: string, params: Record<string, string>, tries = 4) {
+  let last = "";
+  for (let i = 0; i < tries; i++) {
     const r = await fetch(SHEET_API + resource, { method: "POST", headers: { Authorization: "Zoho-oauthtoken " + await accessToken() },
       body: new URLSearchParams(params) });
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.status !== "failure") return j;
-    if (r.status === 429 || r.status >= 500) { await new Promise((s) => setTimeout(s, 3000 * (i + 1))); continue; }
+    last = `${r.status} ${JSON.stringify(j).slice(0, 150)}`;
+    if (r.status === 429 || r.status >= 500) { if (i < tries - 1) await new Promise((s) => setTimeout(s, 3000 * (i + 1))); continue; }
     throw new Error(`Zoho ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
   }
-  throw new Error("Zoho busy (rate limit)");
+  throw new Error(`Zoho busy after ${tries} tries: ` + last);
 }
-async function appendRows(resource: string, worksheet: string, headers: string[], rows: unknown[][]) {
+// Zoho can answer "too many people are working on this spreadsheet" (500) on a big sheet and STILL add the rows, sometimes
+// minutes later (seen on Combined Data, 8 Dec 2026: every retry landed too, so rows were doubled). So an add is never
+// repeated straight away. A refused chunk is parked in zoho.pending with its last row as a marker; from 5 minutes on,
+// each run looks for the marker: there -> it landed, drop it; still missing after 5 more minutes -> send it once more.
+async function countWhere(resource: string, worksheet: string, col: string, v: string) {
+  const j = await zohoCall(resource, { method: "worksheet.records.fetch", worksheet_name: worksheet, header_row: "1",
+    criteria: `"${col}"="${v.replace(/"/g, '\\"')}"`, column_names: col });
+  return Number(j.records_count || (j.records || []).length || 0);
+}
+async function addOnce(resource: string, worksheet: string, data: unknown[]) {
+  await zohoCall(resource, { method: "worksheet.records.add", worksheet_name: worksheet, header_row: "1", json_data: JSON.stringify(data) }, 1);
+}
+async function appendRows(resource: string, worksheet: string, headers: string[], rows: unknown[][], probeCol: string) {
+  const pi = headers.indexOf(probeCol);
   for (let i = 0; i < rows.length; i += 500) {
-    const data = rows.slice(i, i + 500).map((r) => Object.fromEntries(headers.map((h, k) => [h, r[k] ?? ""])));
-    await zohoCall(resource, { method: "worksheet.records.add", worksheet_name: worksheet, header_row: "1", json_data: JSON.stringify(data) });
+    const chunk = rows.slice(i, i + 500);
+    const data = chunk.map((r) => Object.fromEntries(headers.map((h, k) => [h, r[k] ?? ""])));
+    const probe = String(chunk[chunk.length - 1][pi] ?? "");
+    const before = probe ? await countWhere(resource, worksheet, probeCol, probe) : 0;
+    try { await addOnce(resource, worksheet, data); }
+    catch (e) {
+      await sql`insert into zoho.pending (resource, worksheet, probe_col, probe, before, data, error)
+                values (${resource}, ${worksheet}, ${probeCol}, ${probe}, ${before}, ${sql.json(data)}, ${String((e as Error).message).slice(0, 300)})`;
+    }
+  }
+}
+async function settlePending(resource: string) {
+  const rows = await sql`select * from zoho.pending where resource = ${resource} and tries < 99 and at < now() - interval '5 minutes' order by id limit 5`;
+  for (const p of rows) {
+    if (p.probe && await countWhere(resource, p.worksheet, p.probe_col, p.probe) > p.before) {
+      await sql`delete from zoho.pending where id = ${p.id}`;   // it landed
+    } else if (p.tries >= 3) {
+      await sql`update zoho.pending set tries = 99, error = 'gave up after 3 sends: ' || coalesce(error, '') where id = ${p.id}`;
+    } else {
+      try { await addOnce(resource, p.worksheet, p.data); } catch (_) { /* checked again in 5 minutes */ }
+      await sql`update zoho.pending set at = now(), tries = tries + 1 where id = ${p.id}`;
+    }
   }
 }
 async function config() { const r = await sql`select v from zoho.state where k = 'config'`; return r[0]?.v || {}; }
@@ -184,23 +219,27 @@ async function ingest(sheet: string, records: unknown[]) {
   const cfg = await config();
   const c = cfg[sheet];
   if (!c || !c.resource) throw new Error(`Zoho sheet for '${sheet}' not configured yet`);
+  await settlePending(c.resource);
   const om = await ownerMap();
   const built = records.map((r) => sheet === "stage" ? stageRow(r, om) : irrRow(r, om));
   const parseFailed = built.filter((b) => b.parseFail).length;
-  const { fresh, freshKeys } = await freshOnly(built);
-  if (fresh.length) {
-    if (sheet === "stage") {
-      await appendRows(c.resource, c.main, STAGE_HEADERS, fresh.map((b) => b.row));
-    } else {
-      const buckets: Record<string, unknown[][]> = { [c.main]: [] };
-      for (const b of fresh) { buckets[c.main].push(b.row); if (b.target) (buckets[b.target] ||= []).push(b.row); }
-      for (const [ws, rows] of Object.entries(buckets)) if (rows.length) await appendRows(c.resource, ws, IRR_HEADERS, rows);
-    }
+  // repeats are tracked per tab, and each tab is marked as soon as it is written: a retry after a Zoho failure part-way
+  // writes only the tabs that are still missing, so nothing is doubled
+  const groups: Record<string, Built[]> = {};
+  if (sheet === "stage") groups[c.main] = built;
+  else for (const b of built) { (groups[c.main] ||= []).push(b); if (b.target) (groups[b.target] ||= []).push(b); }
+  let written = 0;
+  for (const [ws, list] of Object.entries(groups)) {
+    const { fresh, freshKeys } = await freshOnly(ws === c.main ? list : list.map((b) => ({ ...b, key: b.key + "|" + ws })));
+    if (!fresh.length) continue;
+    await appendRows(c.resource, ws, sheet === "stage" ? STAGE_HEADERS : IRR_HEADERS, fresh.map((b) => b.row),
+      sheet === "stage" ? "ProspectID" : "Dedupe Key");
     await markSeen(freshKeys);
+    if (ws === c.main) written = fresh.length;
   }
-  await sql`insert into zoho.log (sheet, received, written, parse_failed) values (${sheet}, ${records.length}, ${fresh.length}, ${parseFailed})`;
+  await sql`insert into zoho.log (sheet, received, written, parse_failed) values (${sheet}, ${records.length}, ${written}, ${parseFailed})`;
   await sql`delete from zoho.log where at < now() - interval '14 days'`;
-  return { ok: parseFailed === 0, received: records.length, written: fresh.length, parseFailed };
+  return { ok: parseFailed === 0, received: records.length, written, parseFailed };
 }
 
 Deno.serve(async (req) => {
@@ -211,8 +250,36 @@ Deno.serve(async (req) => {
   try {
     const ZS_TOKEN = await getAuth("zs_token"), ZS_SETUP_TOKEN = await getAuth("zs_setup_token");
     if (req.method === "GET") return out({ ok: true, service: "zoho-sheets" });
-    if (action === "setup") {
-      if (!ZS_SETUP_TOKEN || tok !== ZS_SETUP_TOKEN) return out({ error: "unauthorized" }, 401);
+    if (action === "setup" || action === "check" || action === "topup") {
+      // the GitHub setup key, or this project's service key (its own env value, or one Auth's admin API accepts)
+      let how = "";
+      if (ZS_SETUP_TOKEN && tok === ZS_SETUP_TOKEN) how = "setup key";
+      else if (tok && tok === (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "-")) how = "service key";
+      else if (tok.length > 40) {
+        const r = await fetch(Deno.env.get("SUPABASE_URL") + "/auth/v1/admin/users?per_page=1", { headers: { apikey: tok } });
+        if (r.ok) how = "secret key"; await r.body?.cancel();
+      }
+      if (!how) {
+        const kind = tok.startsWith("eyJ") ? "jwt" : tok.startsWith("sb_") ? tok.slice(0, 10) : "other";
+        await sql`insert into zoho.log (sheet, error) values ('setup', ${"refused: key kind " + kind + ", length " + tok.length})`;
+        return out({ error: "unauthorized" }, 401);
+      }
+      if (action === "check") return out({ ok: true, how });
+      if (action === "topup") {   // one-off gap fill from GitHub: rows read from the Google sheet, written as they are
+        const b = await req.json();
+        const c = (await config())[b.sheet];
+        if (!c?.resource || !Array.isArray(b.rows)) return out({ error: "need sheet + rows" }, 400);
+        const headers = b.sheet === "stage" ? STAGE_HEADERS : IRR_HEADERS;
+        const rows = b.rows.map((r: unknown[]) => headers.map((_, i) => r[i] ?? ""));
+        const groups: Record<string, unknown[][]> = { [c.main]: rows };
+        if (b.sheet === "irrelevant") for (const r of rows) { const t = resolveStageSheet(String(r[8])); if (t) (groups[t] ||= []).push(r); }
+        const res: Record<string, number> = {};
+        for (const [ws, list] of Object.entries(groups)) {
+          await appendRows(c.resource, ws, headers, list, b.sheet === "stage" ? "ProspectID" : "Dedupe Key");
+          res[ws] = list.length;
+        }
+        return out({ ok: true, res });
+      }
       const b = await req.json();
       for (const k of ["refresh_token", "client_id", "client_secret"]) if (!b[k]) return out({ error: "missing " + k }, 400);
       await sql`insert into zoho.auth (k, v) values ('refresh_token', ${b.refresh_token}), ('client_id', ${b.client_id}),
@@ -233,6 +300,18 @@ Deno.serve(async (req) => {
     if (action === "zoho") {   // a raw Zoho Sheet call, for setup checks by hand (same token)
       const b = await req.json();
       return out(await zohoCall(b.resource, b.params));
+    }
+    if (action === "delete_rows") {   // remove a block of rows by hand (bottom-up, 100 at a time: Zoho's limit per call)
+      const b = await req.json();
+      let n = 0;
+      for (let hi = Number(b.to); hi >= Number(b.from); hi -= 100) {
+        const lo = Math.max(Number(b.from), hi - 99);
+        const ids = Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+        await zohoCall(b.resource, { method: "worksheet.records.delete", worksheet_name: b.worksheet, header_row: "1",
+          delete_rows: "true", row_array: "[" + ids.join(",") + "]" });
+        n += ids.length;
+      }
+      return out({ ok: true, rows: n });
     }
     if (action === "retention") {
       const cfg = await config(), res: Record<string, unknown> = {};
