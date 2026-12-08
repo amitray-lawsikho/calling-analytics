@@ -40,6 +40,12 @@ manual calls and LSQ stage changes. Rules: [docs/definitions.md](docs/definition
   Glossary page (`#glossary`, Amit, 27 Nov 2026): the counting and flag rules in words; keep it in step with `flagOf()` and
   `etl/suspicious.py` when a rule changes. Phone numbers in both call lists have a copy button.
 
+- Zoho mirror of the LSQ live sheets (Amit, 8 Dec 2026, during the move to Zoho; delete when Google closes): edge function
+  `zoho-sheets` (verify_jwt off, keys in `zoho.auth`) writes the same rows as the two Google Apps Scripts (Stage Changed (Version 2),
+  Irrelevant/Not Interested/Invalid for all teams) into their Zoho copies. Fed by the Cloudflare workers lsq-webhook-buffer-2 (stage)
+  and lsq-webhook-buffer (irrelevant) through their own `zoho_inbox` D1 queue; the Google path in the workers is unchanged.
+  Schema `zoho` (migration `20261208_zoho_sheets_mirror.sql`). Never change the Google sheets or Apps Scripts for this.
+
 ## Rules
 - Update button (Amit, 25 Nov 2026): only Calling admins (`portal.can_admin('calling')`; button shown via `ca_can_update`); `request_refresh` refuses while a refresh is running ('already_running') and within an hour
   of the last successful one ('recent'), so refreshes never pile up; pg_cron and the daily reports call `_dispatch_refresh` directly.

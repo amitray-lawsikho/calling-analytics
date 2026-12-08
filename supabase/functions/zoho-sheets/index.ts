@@ -1,0 +1,263 @@
+// zoho-sheets (Calling project): mirrors the two LSQ live sheets into Zoho Sheet (Amit, 8 Dec 2026). The Cloudflare
+// webhook workers keep sending to the Google Apps Scripts exactly as before; they also send the same batches here, and
+// this function writes the SAME rows the Apps Scripts write (ported 1:1) into the Zoho copies. Google is never touched.
+//   POST ?sheet=stage       (lsq-webhook-buffer-2)  -> Stage Changed (Version 2): 17 columns A..Q, one tab
+//   POST ?sheet=irrelevant  (lsq-webhook-buffer)    -> Irrelevant/Not Interested/Invalid: 13 columns A..M, Combined Data +
+//                                                      Not Interested / Irrelevant / Invalid by new-stage prefix
+//   POST ?action=setup      (GitHub workflow)       -> stores the Zoho Sheet refresh token
+//   POST ?action=retention  (pg_cron, nightly)      -> drops rows older than 60 / 90 days, like deleteOldRows
+//   POST ?action=config     (by hand)               -> sheet ids / tab names
+// Body for the sheets: {"records":[<raw LSQ payload>, ...]} - the Worker's batch format. Header x-zs-token must match.
+// verify_jwt = false (the callers are a Worker and GitHub), checked against zoho.auth 'zs_token' / 'zs_setup_token'.
+import postgres from "https://deno.land/x/postgresjs@v3.4.4/mod.js";
+
+const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { max: 2, prepare: false });
+const SHEET_API = "https://sheet.zoho.in/api/v2/";
+const ACCOUNTS = "https://accounts.zoho.in/oauth/v2/token";
+const TEAM_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRT73ztvPNZSvIu5WLxo-3WQ76JMAnt4P9dITd4EAbjSvuDytfgvdfri1WPXotCjm_Etnb80_Q7S-wf/pub?gid=0&single=true&output=csv";
+const TZ = "Asia/Kolkata";
+
+const STAGE_HEADERS = ["Timestamp", "ProspectID", "FirstName", "EmailAddress", "Phone", "Alternate_Phone_Number", "Source",
+  "Old_Contact_Stage", "New_Contact_Stage", "Phone call counter", "Last Called Date", "Stage Changed By", "Stage_Changed_On",
+  "Comments", "Team Name", "Vertical Name", "Date"];
+const IRR_HEADERS = ["Timestamp", "Date", "Prospect ID", "Name", "Phone Number", "Email-ID", "Owner", "Contact Stage Old",
+  "Contact Stage New", "Team", "Vertical", "Comments", "Dedupe Key"];
+const STAGE_SHEET_MAP: Record<string, string> = { "not interested": "Not Interested", "irrelevant": "Irrelevant", "invalid": "Invalid" };
+const DEDUPE_HOURS = 6;
+
+const out = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "Content-Type": "application/json" } });
+
+// ---------------------------------------------------------------- helpers (same as the Apps Scripts)
+const norm = (v: unknown) => v === null || v === undefined ? "" :
+  String(v).replace(/[\u00A0\u200B-\u200D\uFEFF]/g, " ").replace(/\s+/g, " ").trim();
+const val = (v: unknown) => { const s = norm(v); return !s || ["null", "undefined"].includes(s.toLowerCase()) ? "" : s; };
+const phoneVal = (v: unknown) => { const s = val(v); return s.includes("-") ? s.substring(s.lastIndexOf("-") + 1).trim() : s; };
+const normalizeKey = (s: unknown) => norm(s).toLowerCase();
+function parts(d: Date) {
+  const f = new Intl.DateTimeFormat("en-GB", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).formatToParts(d);
+  const g = (t: string) => f.find((p) => p.type === t)!.value;
+  return { y: g("year"), m: g("month"), d: g("day"), H: g("hour") === "24" ? "00" : g("hour"), M: g("minute"), S: g("second") };
+}
+const stamp = (d: Date) => { const p = parts(d); return `${p.d}/${p.m}/${p.y} ${p.H}:${p.M}:${p.S}`; };   // dd/MM/yyyy HH:mm:ss IST
+const ddmmyyyy = (d: Date) => { const p = parts(d); return `${p.d}/${p.m}/${p.y}`; };
+async function md5(s: string) {
+  const b = new Uint8Array(await crypto.subtle.digest("SHA-1", new TextEncoder().encode(s)));
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------------------------------------------------------------- team map (published CSV, 1 h cache)
+let teamCache: { at: number; map: Record<string, { team: string; vertical: string }> } | null = null;
+function parseCsv(t: string): string[][] {
+  const rows: string[][] = []; let row: string[] = [], cell = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) { if (c === '"') { if (t[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += c; }
+    else if (c === '"') q = true; else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && t[i + 1] === "\n") i++; row.push(cell); rows.push(row); row = []; cell = ""; }
+    else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+async function ownerMap() {
+  if (teamCache && Date.now() - teamCache.at < 3600_000) return teamCache.map;
+  const map: Record<string, { team: string; vertical: string }> = {};
+  try {
+    const r = await fetch(TEAM_CSV_URL);
+    if (r.ok) {
+      const rows = parseCsv(await r.text());
+      const h = (rows[0] || []).map(normalizeKey);
+      const find = (c: string[]) => { for (const x of c) { const i = h.indexOf(x); if (i !== -1) return i; } return -1; };
+      const ci = find(["caller name", "caller", "name"]), ti = find(["team name", "team"]), vi = find(["vertical", "vertical name"]);
+      if (ci !== -1) for (const r2 of rows.slice(1)) {
+        const caller = norm(r2[ci]); if (!caller) continue;
+        map[normalizeKey(caller)] = { team: ti !== -1 ? norm(r2[ti]) : "", vertical: vi !== -1 ? norm(r2[vi]) : "" };
+      }
+    }
+  } catch (_) { /* rows still land, just without team, like the Apps Script */ }
+  teamCache = { at: Date.now(), map };
+  return map;
+}
+
+// ---------------------------------------------------------------- rows (ported 1:1)
+type Built = { row: unknown[]; key: string; parseFail: boolean; target?: string };
+function payloadOf(raw: unknown) {
+  if (raw && typeof raw === "object") return raw as Record<string, any>;
+  let p = JSON.parse(String(raw)); if (typeof p === "string") p = JSON.parse(p); return p;
+}
+function stageRow(raw: unknown, om: Record<string, any>): Built {
+  const now = new Date();
+  let p: Record<string, any>;
+  try { p = payloadOf(raw); } catch (_) {
+    const bad = new Array(17).fill(""); bad[0] = stamp(now); bad[1] = "PARSE_FAIL"; bad[13] = String(raw).slice(0, 45000); bad[16] = ddmmyyyy(now);
+    return { row: bad, key: "parsefail-" + now.getTime() + "-" + Math.random(), parseFail: true };
+  }
+  const before = p.Before || {}, after = p.After || {};
+  const prospectId = val(after.ProspectID), oldStage = val(before.ProspectStage), newStage = val(after.ProspectStage);
+  let changedBy = val(after.ModifiedByName);
+  if (!changedBy || changedBy.toLowerCase() === "system") changedBy = val(after.Owner_FullName);
+  const stageChangedOn = val(after.ModifiedOn);
+  const counterRaw = val(after.mx_Phone_call_counter);
+  let comment = val(after.mx_Conversation_Summary); if (!comment) comment = val(after.mx_Bot_Call_Comments);
+  const info = om[normalizeKey(changedBy)] || { team: "", vertical: "" };
+  const row = [stamp(now), prospectId, val(after.FirstName), val(after.EmailAddress), phoneVal(after.Phone), phoneVal(after.Mobile),
+    val(after.Source), oldStage, newStage, counterRaw === "" ? 0 : counterRaw, val(after.mx_Last_Call_new), changedBy, stageChangedOn,
+    comment, info.team, info.vertical, ddmmyyyy(now)];
+  return { row, key: "d2_" + [prospectId, oldStage, newStage, changedBy, stageChangedOn].join("|"), parseFail: false };
+}
+function resolveStageSheet(stage: string) {
+  const key = norm(stage).toLowerCase(); if (!key) return "";
+  if (STAGE_SHEET_MAP[key]) return STAGE_SHEET_MAP[key];
+  for (const k of Object.keys(STAGE_SHEET_MAP)) if (key.indexOf(k) === 0) return STAGE_SHEET_MAP[k];
+  return "";
+}
+function irrRow(raw: unknown, om: Record<string, any>): Built {
+  const now = new Date();
+  let p: Record<string, any>;
+  try { p = payloadOf(raw); } catch (_) {
+    const row = [stamp(now), ddmmyyyy(now), "PARSE_FAIL", "", "", "", "", "", "", "", "", String(raw).slice(0, 45000), "parsefail-" + now.getTime()];
+    return { row, key: "dk_" + row[12], parseFail: true };
+  }
+  const before = p.Before || {}, after = p.After || p || {};
+  const prospectId = val(after.ProspectID);
+  const firstName = val(after.FirstName), lastName = val(after.LastName);
+  const name = lastName ? (firstName + " " + lastName).trim() : firstName;
+  let owner = val(after.ModifiedByName); if (!owner || owner.toLowerCase() === "system") owner = val(after.Owner_FullName);
+  const oldStage = val(before.ProspectStage), newStage = val(after.ProspectStage);
+  const info = om[owner.toLowerCase()] || { team: "", vertical: "" };
+  const dedupeKey = [prospectId, val(after.ModifiedOn) || val(after.ProspectStageModifiedOn) || "", newStage].join("|");
+  const row = [stamp(now), ddmmyyyy(now), prospectId, name, phoneVal(after.Phone), val(after.EmailAddress), owner, oldStage, newStage,
+    info.team, info.vertical, val(after.mx_Conversation_Summary), dedupeKey];
+  return { row, key: "dk_" + dedupeKey, parseFail: false, target: resolveStageSheet(newStage) };
+}
+
+// ---------------------------------------------------------------- dedupe (6 h, like CacheService)
+async function freshOnly(built: Built[]) {
+  const keys = await Promise.all(built.map((b) => md5(b.key)));
+  const seen = new Set((await sql`select key from zoho.seen where key = any(${keys}) and at > now() - make_interval(hours => ${DEDUPE_HOURS})`)
+    .map((r: any) => r.key));
+  const used = new Set<string>(), fresh: Built[] = [], freshKeys: string[] = [];
+  built.forEach((b, i) => { const k = keys[i]; if (seen.has(k) || used.has(k)) return; used.add(k); fresh.push(b); freshKeys.push(k); });
+  return { fresh, freshKeys };
+}
+async function markSeen(keys: string[]) {
+  if (!keys.length) return;
+  await sql`insert into zoho.seen ${sql(keys.map((key) => ({ key })))} on conflict (key) do update set at = now()`;
+  await sql`delete from zoho.seen where at < now() - make_interval(hours => ${DEDUPE_HOURS})`;
+}
+
+// ---------------------------------------------------------------- Zoho
+async function getAuth(k: string) { const r = await sql`select v from zoho.auth where k = ${k}`; return r[0]?.v || ""; }
+async function accessToken() {
+  const exp = Number(await getAuth("access_expires") || 0), tok = await getAuth("access_token");
+  if (tok && Date.now() < exp - 120_000) return tok;
+  const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: await getAuth("refresh_token"),
+    client_id: await getAuth("client_id"), client_secret: await getAuth("client_secret") });
+  const j = await (await fetch(ACCOUNTS, { method: "POST", body })).json();
+  if (!j.access_token) throw new Error("Zoho sign-in failed: " + (j.error || "no token"));
+  await sql`insert into zoho.auth (k, v) values ('access_token', ${j.access_token}), ('access_expires', ${String(Date.now() + (j.expires_in || 3600) * 1000)})
+            on conflict (k) do update set v = excluded.v, updated_at = now()`;
+  return j.access_token as string;
+}
+async function zohoCall(resource: string, params: Record<string, string>) {
+  for (let i = 0; i < 4; i++) {
+    const r = await fetch(SHEET_API + resource, { method: "POST", headers: { Authorization: "Zoho-oauthtoken " + await accessToken() },
+      body: new URLSearchParams(params) });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.status !== "failure") return j;
+    if (r.status === 429 || r.status >= 500) { await new Promise((s) => setTimeout(s, 3000 * (i + 1))); continue; }
+    throw new Error(`Zoho ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
+  }
+  throw new Error("Zoho busy (rate limit)");
+}
+async function appendRows(resource: string, worksheet: string, headers: string[], rows: unknown[][]) {
+  for (let i = 0; i < rows.length; i += 500) {
+    const data = rows.slice(i, i + 500).map((r) => Object.fromEntries(headers.map((h, k) => [h, r[k] ?? ""])));
+    await zohoCall(resource, { method: "worksheet.records.add", worksheet_name: worksheet, header_row: "1", json_data: JSON.stringify(data) });
+  }
+}
+async function config() { const r = await sql`select v from zoho.state where k = 'config'`; return r[0]?.v || {}; }
+
+// ---------------------------------------------------------------- handlers
+async function ingest(sheet: string, records: unknown[]) {
+  const cfg = await config();
+  const c = cfg[sheet];
+  if (!c || !c.resource) throw new Error(`Zoho sheet for '${sheet}' not configured yet`);
+  const om = await ownerMap();
+  const built = records.map((r) => sheet === "stage" ? stageRow(r, om) : irrRow(r, om));
+  const parseFailed = built.filter((b) => b.parseFail).length;
+  const { fresh, freshKeys } = await freshOnly(built);
+  if (fresh.length) {
+    if (sheet === "stage") {
+      await appendRows(c.resource, c.main, STAGE_HEADERS, fresh.map((b) => b.row));
+    } else {
+      const buckets: Record<string, unknown[][]> = { [c.main]: [] };
+      for (const b of fresh) { buckets[c.main].push(b.row); if (b.target) (buckets[b.target] ||= []).push(b.row); }
+      for (const [ws, rows] of Object.entries(buckets)) if (rows.length) await appendRows(c.resource, ws, IRR_HEADERS, rows);
+    }
+    await markSeen(freshKeys);
+  }
+  await sql`insert into zoho.log (sheet, received, written, parse_failed) values (${sheet}, ${records.length}, ${fresh.length}, ${parseFailed})`;
+  await sql`delete from zoho.log where at < now() - interval '14 days'`;
+  return { ok: parseFailed === 0, received: records.length, written: fresh.length, parseFailed };
+}
+
+Deno.serve(async (req) => {
+  const u = new URL(req.url);
+  const action = u.searchParams.get("action") || "";
+  const sheet = u.searchParams.get("sheet") || "";
+  const tok = req.headers.get("x-zs-token") || "";
+  try {
+    const ZS_TOKEN = await getAuth("zs_token"), ZS_SETUP_TOKEN = await getAuth("zs_setup_token");
+    if (req.method === "GET") return out({ ok: true, service: "zoho-sheets" });
+    if (action === "setup") {
+      if (!ZS_SETUP_TOKEN || tok !== ZS_SETUP_TOKEN) return out({ error: "unauthorized" }, 401);
+      const b = await req.json();
+      for (const k of ["refresh_token", "client_id", "client_secret"]) if (!b[k]) return out({ error: "missing " + k }, 400);
+      await sql`insert into zoho.auth (k, v) values ('refresh_token', ${b.refresh_token}), ('client_id', ${b.client_id}),
+                ('client_secret', ${b.client_secret}), ('access_token', ''), ('access_expires', '0')
+                on conflict (k) do update set v = excluded.v, updated_at = now()`;
+      await accessToken();
+      return out({ ok: true, stored: true });
+    }
+    if (!ZS_TOKEN || tok !== ZS_TOKEN) return out({ error: "unauthorized" }, 401);
+    if (action === "config") {
+      const b = await req.json();
+      await sql`insert into zoho.state (k, v) values ('config', ${sql.json(b)}) on conflict (k) do update set v = excluded.v, updated_at = now()`;
+      return out({ ok: true });
+    }
+    if (action === "list") {   // tab names of a Zoho sheet, to fill the config
+      return out(await zohoCall(u.searchParams.get("resource") || "", { method: "worksheet.list" }));
+    }
+    if (action === "zoho") {   // a raw Zoho Sheet call, for setup checks by hand (same token)
+      const b = await req.json();
+      return out(await zohoCall(b.resource, b.params));
+    }
+    if (action === "retention") {
+      const cfg = await config(), res: Record<string, unknown> = {};
+      for (const [name, days, tabs] of [["stage", 60, null], ["irrelevant", 90, ["Not Interested", "Irrelevant", "Invalid"]]] as const) {
+        const c = cfg[name]; if (!c?.resource) continue;
+        const cutoff = new Date(Date.now() - days * 86400_000);
+        const p = parts(cutoff);
+        for (const ws of [c.main, ...(tabs || [])]) {
+          try {
+            res[`${name}:${ws}`] = await zohoCall(c.resource, { method: "worksheet.records.delete", worksheet_name: ws, header_row: "1",
+              criteria: `"Timestamp"<"${p.y}-${p.m}-${p.d}"`, delete_rows: "true" });
+          } catch (e) { res[`${name}:${ws}`] = String((e as Error).message).slice(0, 200); }
+        }
+      }
+      return out({ ok: true, res });
+    }
+    if (sheet === "stage" || sheet === "irrelevant") {
+      const b = await req.json();
+      if (!Array.isArray(b?.records)) return out({ error: "body must be {records:[...]}" }, 400);
+      return out(await ingest(sheet, b.records));
+    }
+    return out({ error: "unknown request" }, 400);
+  } catch (e) {
+    const m = String((e as Error).message || e).slice(0, 300);
+    try { await sql`insert into zoho.log (sheet, error) values (${sheet || action}, ${m})`; } catch (_) { /* ignore */ }
+    return out({ ok: false, error: m }, 500);   // 500 -> the Worker keeps the batch and retries
+  }
+});
