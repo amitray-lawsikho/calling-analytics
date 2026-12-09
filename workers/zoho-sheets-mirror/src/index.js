@@ -50,6 +50,19 @@ function payloadOf(raw) {
   let p = JSON.parse(String(raw)); if (typeof p === "string") p = JSON.parse(p); return p;
 }
 
+// ---------------------------------------------------------------- exact write count (for the daily budget)
+// Every D1 answer says how many rows it wrote (meta.rows_written, the number Cloudflare bills against the 100,000 a day);
+// the wrappers add them up, so the budget is measured, not estimated.
+let WRITES = 0;
+const addMeta = (r) => { WRITES += Number(r?.meta?.rows_written || 0); return r; };
+function stmt(st) {
+  return { _raw: st, bind: (...a) => stmt(st.bind(...a)), run: async () => addMeta(await st.run()), all: async () => addMeta(await st.all()),
+    first: (...a) => st.first(...a) };
+}
+const counted = (db) => db && { prepare: (sql) => stmt(db.prepare(sql)),
+  batch: async (list) => { const r = await db.batch(list.map((x) => x._raw)); r.forEach(addMeta); return r; } };
+const countedEnv = (env) => ({ ...env, DB: counted(env.DB), Q_STAGE: counted(env.Q_STAGE), Q_IRR: counted(env.Q_IRR) });
+
 // ---------------------------------------------------------------- D1 state
 const getAuth = async (env, k) => (await env.DB.prepare("SELECT v FROM auth WHERE k = ?").bind(k).first())?.v || "";
 const setAuth = (env, k, v) => env.DB.prepare(
@@ -338,7 +351,8 @@ async function retention(env) {
 
 // ---------------------------------------------------------------- handlers
 export default {
-  async fetch(req, env, ctx) {
+  async fetch(req, rawEnv, ctx) {
+    const env = countedEnv(rawEnv);
     const u = new URL(req.url);
     const seg = u.pathname.split("/").filter(Boolean);
     try {
@@ -359,7 +373,7 @@ export default {
           (SELECT count(*) FROM pending WHERE tries >= 99) gave_up, (SELECT max(at) FROM log) last_run`).first();
         const qs = await Promise.all([env.Q_STAGE, env.Q_IRR].map((q) => q.prepare("SELECT count(*) n FROM zoho_inbox").first()));
         const errs = await env.DB.prepare("SELECT at, sheet, error FROM log WHERE error IS NOT NULL AND sheet <> 'retention' ORDER BY id DESC LIMIT 3").all();
-        return json({ ok: true, version: "3", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
+        return json({ ok: true, version: "4", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
           last_errors: errs.results });
       }
       const admin = await getAuth(env, "admin_key");
@@ -395,7 +409,8 @@ export default {
     }
   },
 
-  async scheduled(event, env, ctx) {
+  async scheduled(event, rawEnv, ctx) {
+    const env = countedEnv(rawEnv);
     const t = new Date(event.scheduledTime);
     ctx.waitUntil((async () => {
       if (!(await getState(env, "started"))?.v) return;   // switched on by hand once the Supabase mirror is stopped
@@ -407,16 +422,17 @@ export default {
 };
 
 // Free-plan guard: D1's 100,000 rows written a day are shared by the whole account, the two LSQ buffer Workers (the Google
-// path) included. The mirror counts what it writes (about 8 rows per event) and stops for the rest of the UTC day at
+// path) included. The mirror adds up what it really writes (D1's own count) and stops for the rest of the UTC day at
 // WRITE_BUDGET, so it can never take the Google path down. Events wait in their queues meanwhile; nothing is lost.
-const WRITE_BUDGET = 40000, ROWS_PER_EVENT = 8;
+const WRITE_BUDGET = 40000;
 async function runSlot(env, slot, force = false) {
   const day = new Date().toISOString().slice(0, 10);
   const b = (await getState(env, "budget"))?.v;
   const used = b?.day === day ? b.rows : 0;
   if (used >= WRITE_BUDGET && !force) return { slot, paused: "daily write budget reached", used };
+  const before = WRITES;
   const res = slot === "lsq" ? await drainLsq(env) : await drainBuffer(env, slot);
-  const events = slot === "lsq" ? Object.values(res).reduce((a, n) => a + (typeof n === "number" ? n : 0), 0) : (res.sent || 0);
-  if (events) await setState(env, "budget", { day, rows: used + events * ROWS_PER_EVENT + 6 }).run();
-  return { ...res, budget_used: used + (events ? events * ROWS_PER_EVENT + 6 : 0) };
+  const wrote = WRITES - before;
+  if (wrote) await setState(env, "budget", { day, rows: used + wrote + 2 }).run();
+return { ...res, budget_used: used + (wrote ? wrote + 2 : 0) };
 }

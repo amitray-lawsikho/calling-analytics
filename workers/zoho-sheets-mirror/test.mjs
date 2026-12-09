@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 const mk = (sql) => { const db = new DatabaseSync(":memory:"); db.exec(sql); return db; };
 const d1 = (db) => ({
   prepare(sql) { let a = []; const st = db.prepare(sql); const o = {
-    bind(...x) { a = x; return o; }, async run() { const r = st.run(...a); return { meta: { changes: Number(r.changes) } }; },
-    async first() { return st.get(...a) ?? null; }, async all() { return { results: st.all(...a) }; }, _run() { return st.run(...a); } }; return o; },
+    bind(...x) { a = x; return o; }, async run() { const r = st.run(...a); return { meta: { changes: Number(r.changes), rows_written: Number(r.changes) } }; },
+    async first() { return st.get(...a) ?? null; }, async all() { const rows = st.all(...a); return { results: rows, meta: { rows_written: /^\s*(insert|update|delete)/i.test(sql) ? rows.length : 0 } }; }, _run() { return st.run(...a); } }; return o; },
   async batch(list) { return Promise.all(list.map((s) => s.run())); },
 });
 const QS = "CREATE TABLE zoho_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, dedupe_key TEXT UNIQUE, received_at TEXT, payload TEXT, batch_id TEXT, claimed_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT);";
