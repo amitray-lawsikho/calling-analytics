@@ -281,6 +281,62 @@ async function drainLsq() {
   return res;
 }
 
+
+// ---------------------------------------------------------------- Follow Up / Discovery / Roadmap tabs and their pivots (Amit, 9 Dec 2026)
+// The copies into Zoho were values only, so these tabs were frozen. ?action=views (once per workbook) puts back the Google
+// FILTER formulas and rebuilds the 3 pivot tabs as formula pivots (team x day of a chosen month, count of the stage), so they
+// follow Combined Data by themselves. Zoho Sheet takes ';' between arguments.
+const CD = (c: string) => `'Combined Data'!$${c}$2:$${c}$100000`;
+const S = "DATE(VALUE(RIGHT($B$2;4));VALUE(LEFT($B$2;2));1)", E = `EOMONTH(${S};0)`;
+const FILTER_TABS: [string, string][] = [
+  ["Follow Up", `REGEXMATCH(${CD("I")};"Follow")`],
+  ["Discovery", `${CD("I")}="Discovery Call Done"`],
+  ["Roadmap", `REGEXMATCH(${CD("I")};"Roadmap")`],
+];
+const PIVOTS: [string, string, string, string][] = [   // tab, title, regex for the team list, COUNTIFS criterion
+  ["Follow Up Pivots", "TEAMWISE FOLLOWUPS", "^Follow Up For Closure$", "Follow Up For Closure"],
+  ["Discovery Pivots", "TEAMWISE DISCOVERY", "^Discovery Call Done$", "Discovery Call Done"],
+  ["Roadmap Pivots", "TEAMWISE ROADMAPS", "^Roadmap.Done$", "Roadmap?Done"],   // '.' / '?' also match the no-break space LSQ sometimes sends
+];
+async function setCell(res: string, ws: string, row: number, col: number, content: string) {
+  await zohoCall(res, { method: "cell.content.set", worksheet_name: ws, row: String(row), column: String(col), content });
+}
+async function buildViews(res: string) {
+  const done: string[] = [];
+  const names = ((await zohoCall(res, { method: "worksheet.list" })).worksheet_names || []).map((w: any) => w.worksheet_name);
+  for (const [tab, cond] of FILTER_TABS) {
+    if (names.includes(tab)) {
+      const ua = await zohoCall(res, { method: "worksheet.usedarea", worksheet_name: tab });
+      const r = Number(ua.used_row_index ?? ua.used_row ?? 0), c = Number(ua.used_column_index ?? ua.used_column ?? 0);
+      if (r > 0 && c > 0) await zohoCall(res, { method: "range.content.clear", worksheet_name: tab, start_row: "1", start_column: "1",
+        end_row: String(r), end_column: String(c) });
+    } else await zohoCall(res, { method: "worksheet.insert", worksheet_name: tab });
+    await setCell(res, tab, 1, 1, "='Combined Data'!A1:J1");
+    await setCell(res, tab, 2, 1, `=IFERROR(FILTER('Combined Data'!A2:J100000;${cond});"")`);
+    done.push(tab);
+  }
+  for (const [tab, title, rx, crit] of PIVOTS) {
+    if (names.includes(tab)) await zohoCall(res, { method: "worksheet.delete", worksheet_name: tab });
+    await zohoCall(res, { method: "worksheet.insert", worksheet_name: tab });
+    const T = CD("J"), D = CD("B"), G = CD("I"), days = `${S}+SEQUENCE(1;DAY(${E});0)`;
+    const cells: [number, number, string][] = [
+      [1, 1, title],
+      [2, 1, "Month (MM/YYYY)"], [2, 2, '=TEXT(TODAY();"MM/YYYY")'],
+      [3, 1, "Grand Total"],
+      [3, 2, `=COUNTIFS(${D};">="&${S};${D};"<="&${E};${G};"${crit}")`],
+      [3, 3, `=COUNTIFS(${D};${days};${G};"${crit}")`],
+      [4, 1, "Team"], [4, 2, "Total"],
+      [4, 3, `=TEXT(${days};"DD/MM/YYYY")`],
+      [5, 1, `=IFERROR(SORT(UNIQUE(FILTER(${T};(${T}<>"")*REGEXMATCH(${G};"${rx}")*(${D}>=${S})*(${D}<=${E}))));"")`],
+      [5, 2, `=IF(A5:A80="";"";COUNTIFS(${T};A5:A80;${D};">="&${S};${D};"<="&${E};${G};"${crit}"))`],
+      [5, 3, `=IF(A5:A80="";"";COUNTIFS(${T};A5:A80;${D};${days};${G};"${crit}"))`],
+    ];
+    for (const [r, c, v] of cells) await setCell(res, tab, r, c, v);
+    done.push(tab);
+  }
+  return done;
+}
+
 // ---------------------------------------------------------------- handlers
 async function ingest(sheet: string, records: unknown[]) {
   const cfg = await config();
@@ -395,6 +451,7 @@ Deno.serve(async (req) => {
       return out({ ok: true, rows: n });
     }
     if (action === "drain") return out({ ok: true, res: await drainLsq() });
+    if (action === "views") return out({ ok: true, done: await buildViews(u.searchParams.get("resource") || "") });
     if (action === "retention") {
       const cfg = await config(), res: Record<string, unknown> = {};
       // the 4 Followup / Discovery / Roadmap sheets: Combined Data only, 90 days (their deleteOldRows)

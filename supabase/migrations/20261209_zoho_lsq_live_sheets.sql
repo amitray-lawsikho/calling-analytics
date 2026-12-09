@@ -34,3 +34,10 @@ select cron.schedule('zoho-sheets-retention', '10 21 * * *', $$
     headers := jsonb_build_object('Content-Type', 'application/json', 'x-zs-token', (select v from zoho.auth where k = 'zs_token')),
     body := '{}'::jsonb, timeout_milliseconds := 150000);
 $$);
+
+-- by-hand helper for checks on the Zoho copies (raw Zoho Sheet call through zoho-sheets ?action=zoho); service role only
+create or replace function zoho._call(params jsonb, res text default 'y2fj89031662a66b84f39862ee9c0f7c3e5f1') returns bigint language sql security definer set search_path = '' as $$
+  select net.http_post(url := 'https://ybkldfcilvibryoxcuvq.supabase.co/functions/v1/zoho-sheets?action=zoho',
+    headers := jsonb_build_object('Content-Type','application/json','x-zs-token',(select v from zoho.auth where k='zs_token')),
+    body := jsonb_build_object('resource', res, 'params', params), timeout_milliseconds := 120000) $$;
+revoke all on function zoho._call(jsonb, text) from public, anon, authenticated;
