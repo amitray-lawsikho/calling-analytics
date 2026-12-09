@@ -7,11 +7,15 @@
 //   POST ?action=setup      (GitHub workflow)       -> stores the Zoho Sheet refresh token
 //   POST ?action=retention  (pg_cron, nightly)      -> drops rows older than 60 / 90 days, like deleteOldRows
 //   POST ?action=config     (by hand)               -> sheet ids / tab names
+//   POST /lsq/<team>/<key>  (LeadSquared, 2nd webhook) -> Followup / Discovery / Roadmap Created live sheets (Amit, 9 Dec 2026):
+//        the raw body is queued in zoho.inbox and answered at once; ?action=drain (pg_cron, every minute) writes the queued
+//        events to the team's Zoho copy (Combined Data, 12 columns A..L like the 4 Apps Scripts, team / vertical from the Zoho
+//        team_members_data_amit > Teamlist). The Apps Scripts keep their own LSQ webhook, unchanged.
 // Body for the sheets: {"records":[<raw LSQ payload>, ...]} - the Worker's batch format. Header x-zs-token must match.
 // verify_jwt = false (the callers are a Worker and GitHub), checked against zoho.auth 'zs_token' / 'zs_setup_token'.
 import postgres from "https://deno.land/x/postgresjs@v3.4.4/mod.js";
 
-const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { max: 2, prepare: false });
+const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { max: 4, prepare: false });
 const SHEET_API = "https://sheet.zoho.in/api/v2/";
 const ACCOUNTS = "https://accounts.zoho.in/oauth/v2/token";
 const TEAM_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRT73ztvPNZSvIu5WLxo-3WQ76JMAnt4P9dITd4EAbjSvuDytfgvdfri1WPXotCjm_Etnb80_Q7S-wf/pub?gid=0&single=true&output=csv";
@@ -214,6 +218,69 @@ async function settlePending(resource: string) {
 }
 async function config() { const r = await sql`select v from zoho.state where k = 'config'`; return r[0]?.v || {}; }
 
+// ---------------------------------------------------------------- Followup / Discovery / Roadmap Created live sheets
+const LSQ_HEADERS = ["Timestamp", "Date", "Prospect ID", "Name", "Phone Number", "Email-ID", "Owner", "Contact Stage Old",
+  "Contact Stage New", "Team", "Vertical", "Comments"];
+const TEAMLIST = { resource: "ngu72b10445755b4949b39df7a88b5a2ff99d", worksheet: "Teamlist" };   // Zoho team_members_data_amit
+async function zohoTeamMap(): Promise<Record<string, { team: string; vertical: string }>> {
+  const st = (await sql`select v, updated_at from zoho.state where k = 'teamlist'`)[0];
+  if (st && Date.now() - new Date(st.updated_at).getTime() < 3600_000) return st.v;
+  const map: Record<string, { team: string; vertical: string }> = {};
+  try {
+    const j = await zohoCall(TEAMLIST.resource, { method: "worksheet.records.fetch", worksheet_name: TEAMLIST.worksheet,
+      header_row: "1", column_names: "Caller Name,Team Name,Vertical" });
+    for (const r of j.records || []) {
+      const caller = norm(r["Caller Name"]); if (!caller) continue;
+      map[caller.toLowerCase()] = { team: norm(r["Team Name"]), vertical: norm(r["Vertical"]) };
+    }
+  } catch (_) { if (st) return st.v; }   // keep the last good list if Zoho is busy
+  if (Object.keys(map).length) {
+    await sql`insert into zoho.state (k, v) values ('teamlist', ${sql.json(map)}) on conflict (k) do update set v = excluded.v, updated_at = now()`;
+  }
+  return Object.keys(map).length ? map : (st?.v || {});
+}
+// The row the 4 Apps Scripts write (doPost), column for column; the time is when the webhook reached us, in IST.
+function lsqRow(raw: string, at: Date, om: Record<string, any>) {
+  let p: Record<string, any>;
+  try { p = JSON.parse(raw); if (typeof p === "string") p = JSON.parse(p); } catch (_) {
+    return [stamp(at), "PARSE_FAIL", "", "", "", "", "", "", "", "", "", raw.slice(0, 45000)];
+  }
+  const before = p.Before || {}, after = p.After || {};
+  const firstName = val(after.FirstName), lastName = val(after.LastName);
+  let owner = val(after.ModifiedByName); if (!owner || owner.toLowerCase() === "system") owner = val(after.Owner_FullName);
+  const info = owner ? (om[owner.toLowerCase().trim()] || { team: "", vertical: "" }) : { team: "", vertical: "" };
+  return [stamp(at), ddmmyyyy(at), val(after.ProspectID), lastName ? (firstName + " " + lastName).trim() : firstName,
+    phoneVal(after.Phone), val(after.EmailAddress), owner, val(before.ProspectStage), val(after.ProspectStage),
+    info.team, info.vertical, val(after.mx_Conversation_Summary)];
+}
+async function drainLsq() {
+  const sheets = (await sql`select v from zoho.state where k = 'lsq_sheets'`)[0]?.v || {};
+  const waiting = await sql`select team, count(*)::int n from zoho.inbox group by team`;
+  const om = waiting.length ? await zohoTeamMap() : {};
+  const res: Record<string, unknown> = {};
+  // the 4 workbooks are written side by side, so one slow sheet does not hold up the others
+  await Promise.all((Object.entries(sheets) as [string, any][]).map(async ([team, c]) => {
+    let rows: any[] = [];
+    try {
+      await settlePending(c.resource);
+      // taken out of the queue in one step, so a run that overlaps the next minute's cannot write the same events twice
+      rows = await sql`delete from zoho.inbox where id in (select id from zoho.inbox where team = ${team} order by id limit 300
+                       for update skip locked) returning id, at, team, body`;
+      if (!rows.length) { res[team] = 0; return; }
+      rows.sort((a, b) => Number(a.id) - Number(b.id));
+      await appendRows(c.resource, c.main, LSQ_HEADERS, rows.map((r: any) => lsqRow(r.body, new Date(r.at), om)), "Prospect ID");
+      res[team] = rows.length;
+      await sql`insert into zoho.log (sheet, received, written) values (${"lsq:" + team}, ${rows.length}, ${rows.length})`;
+    } catch (e) {
+      // nothing was handed to Zoho (a refused add is parked in zoho.pending, not thrown): put the events back for next minute
+      if (rows.length) await sql`insert into zoho.inbox ${sql(rows.map((r: any) => ({ id: r.id, at: r.at, team: r.team, body: r.body })))}`;
+      res[team] = String((e as Error).message).slice(0, 200);
+      await sql`insert into zoho.log (sheet, error) values (${"lsq:" + team}, ${String(res[team])})`;
+    }
+  }));
+  return res;
+}
+
 // ---------------------------------------------------------------- handlers
 async function ingest(sheet: string, records: unknown[]) {
   const cfg = await config();
@@ -249,6 +316,20 @@ Deno.serve(async (req) => {
   const tok = req.headers.get("x-zs-token") || "";
   try {
     const ZS_TOKEN = await getAuth("zs_token"), ZS_SETUP_TOKEN = await getAuth("zs_setup_token");
+    // LeadSquared's second webhook: /zoho-sheets/lsq/<team>/<key>. LSQ drops any ?query it is given, so the key is in the path.
+    const seg = u.pathname.split("/").filter(Boolean), li = seg.indexOf("lsq");
+    if (li !== -1) {
+      if (req.method !== "POST") return out({ ok: true, service: "zoho-sheets lsq" });   // LSQ probes the URL before saving
+      const team = seg[li + 1] || "", key = seg[li + 2] || "";
+      const lsqKey = await getAuth("lsq_key");
+      if (!lsqKey || key !== lsqKey) return out({ error: "unauthorized" }, 401);
+      const sheets = (await sql`select v from zoho.state where k = 'lsq_sheets'`)[0]?.v || {};
+      if (!sheets[team]) return out({ error: "unknown team" }, 404);
+      const body = await req.text();
+      if (!body.trim()) return out({ ok: true, probe: true });
+      await sql`insert into zoho.inbox (team, body) values (${team}, ${body})`;   // a 500 here makes LSQ retry
+      return out({ ok: true });
+    }
     if (req.method === "GET") return out({ ok: true, service: "zoho-sheets" });
     if (action === "setup" || action === "check" || action === "topup") {
       // the GitHub setup key, or this project's service key (its own env value, or one Auth's admin API accepts)
@@ -313,8 +394,18 @@ Deno.serve(async (req) => {
       }
       return out({ ok: true, rows: n });
     }
+    if (action === "drain") return out({ ok: true, res: await drainLsq() });
     if (action === "retention") {
       const cfg = await config(), res: Record<string, unknown> = {};
+      // the 4 Followup / Discovery / Roadmap sheets: Combined Data only, 90 days (their deleteOldRows)
+      const lsqSheets = (await sql`select v from zoho.state where k = 'lsq_sheets'`)[0]?.v || {};
+      for (const [team, c] of Object.entries(lsqSheets) as [string, any][]) {
+        const p = parts(new Date(Date.now() - 90 * 86400_000));
+        try {
+          res[`lsq:${team}`] = await zohoCall(c.resource, { method: "worksheet.records.delete", worksheet_name: c.main, header_row: "1",
+            criteria: `"Timestamp"<"${p.y}-${p.m}-${p.d}"`, delete_rows: "true" });
+        } catch (e) { res[`lsq:${team}`] = String((e as Error).message).slice(0, 200); }
+      }
       for (const [name, days, tabs] of [["stage", 60, null], ["irrelevant", 90, ["Not Interested", "Irrelevant", "Invalid"]]] as const) {
         const c = cfg[name]; if (!c?.resource) continue;
         const cutoff = new Date(Date.now() - days * 86400_000);

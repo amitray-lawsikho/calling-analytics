@@ -45,6 +45,11 @@ manual calls and LSQ stage changes. Rules: [docs/definitions.md](docs/definition
   Irrelevant/Not Interested/Invalid for all teams) into their Zoho copies. Fed by the Cloudflare workers lsq-webhook-buffer-2 (stage)
   and lsq-webhook-buffer (irrelevant) through their own `zoho_inbox` D1 queue; the Google path in the workers is unchanged.
   Schema `zoho` (migration `20261208_zoho_sheets_mirror.sql`). Never change the Google sheets or Apps Scripts for this.
+  The 4 "Followup / Discovery / Roadmap Created LSQ Live Sheet" (Uzair, Changemakers, ID, US Acc Deepanshi / CD Pratik; Amit, 9 Dec
+  2026): LSQ sends a second webhook to `zoho-sheets/lsq/<team>/<key>` (key `zoho.auth` lsq_key), queued in `zoho.inbox`, written each
+  minute by pg_cron `zoho-lsq-drain` to Combined Data (team / vertical from the Zoho team_members_data_amit > Teamlist); their Apps
+  Script webhooks stay. Nightly `zoho-sheets-retention` drops old rows (Stage V2 60 days, the rest 90). Zoho can refuse an add with
+  "too many people are working on this spreadsheet" and still apply it later, so a refused add is never resent at once (`zoho.pending`).
 
 ## Rules
 - Update button (Amit, 25 Nov 2026): only Calling admins (`portal.can_admin('calling')`; button shown via `ca_can_update`); `request_refresh` refuses while a refresh is running ('already_running') and within an hour
