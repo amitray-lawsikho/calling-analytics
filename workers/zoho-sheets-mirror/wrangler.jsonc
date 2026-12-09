@@ -1,0 +1,14 @@
+{
+  // Zoho copies of the LSQ live sheets (Amit, 9 Dec 2026). Deployed by Cloudflare Workers Builds from the calling-analytics
+  // repo, root directory workers/zoho-sheets-mirror. Free plan: one cron, one queue per minute in turn.
+  "name": "zoho-sheets-mirror",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "zoho_mirror", "database_id": "3949445f-863a-4d38-bd5e-ac95f13c8b21" },
+    { "binding": "Q_STAGE", "database_name": "lsq_inbox_2", "database_id": "ec5c5982-f4f4-4817-b824-31ed85b70b14" },
+    { "binding": "Q_IRR", "database_name": "lsq_inbox", "database_id": "0b106bb2-43ec-4339-9d12-e526de1cc411" }
+  ]
+}
