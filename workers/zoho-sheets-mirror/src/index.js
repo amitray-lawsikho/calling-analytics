@@ -359,7 +359,7 @@ export default {
           (SELECT count(*) FROM pending WHERE tries >= 99) gave_up, (SELECT max(at) FROM log) last_run`).first();
         const qs = await Promise.all([env.Q_STAGE, env.Q_IRR].map((q) => q.prepare("SELECT count(*) n FROM zoho_inbox").first()));
         const errs = await env.DB.prepare("SELECT at, sheet, error FROM log WHERE error IS NOT NULL AND sheet <> 'retention' ORDER BY id DESC LIMIT 3").all();
-        return json({ ok: true, version: "1", ...c, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
+        return json({ ok: true, version: "2", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
           last_errors: errs.results });
       }
       // admin: header x-zs-token = auth 'admin_key'
@@ -394,7 +394,17 @@ export default {
   },
 };
 
+// Free-plan guard: D1's 100,000 rows written a day are shared by the whole account, the two LSQ buffer Workers (the Google
+// path) included. The mirror counts what it writes (about 8 rows per event) and stops for the rest of the UTC day at
+// WRITE_BUDGET, so it can never take the Google path down. Events wait in their queues meanwhile; nothing is lost.
+const WRITE_BUDGET = 40000, ROWS_PER_EVENT = 8;
 async function runSlot(env, slot) {
-  if (slot === "lsq") return drainLsq(env);
-  return drainBuffer(env, slot);
+  const day = new Date().toISOString().slice(0, 10);
+  const b = (await getState(env, "budget"))?.v;
+  const used = b?.day === day ? b.rows : 0;
+  if (used >= WRITE_BUDGET) return { slot, paused: "daily write budget reached", used };
+  const res = slot === "lsq" ? await drainLsq(env) : await drainBuffer(env, slot);
+  const events = slot === "lsq" ? Object.values(res).reduce((a, n) => a + (typeof n === "number" ? n : 0), 0) : (res.sent || 0);
+  if (events) await setState(env, "budget", { day, rows: used + events * ROWS_PER_EVENT + 6 }).run();
+  return { ...res, budget_used: used + (events ? events * ROWS_PER_EVENT + 6 : 0) };
 }
