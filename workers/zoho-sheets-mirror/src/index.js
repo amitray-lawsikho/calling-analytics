@@ -5,7 +5,7 @@
 //   Irrelevant/NI/Invalid       <- queue zoho_inbox in D1 lsq_inbox   (filled by Worker lsq-webhook-buffer),   13 columns + 3 tabs
 //   5 Followup / Discovery / Roadmap Created sheets <- POST /lsq/<team>/<key> (LeadSquared's 2nd webhook), queue `inbox` here
 //   High priority Live Lead Transfers (Elite)     <- POST /lsq/hp/<key>, same queue; kind "hp" in state lsq_sheets (Sheet1 + Log)
-//   Elite Live Follow Up Sheet                    <- POST /lsq/elite/<key>, same queue; kind "elite" (14 columns, keep_days 60)
+//   Elite Live Follow Up Sheet                    <- POST /lsq/elite/<key>, same queue; kind "elite" (14 columns; keep_days 0: its Apps Script's deleteOldRows has no trigger, Google keeps every row)
 //
 // One cron (every minute) works one queue per minute in turn (stage, irrelevant, lsq), so each run stays small for the free
 // plan (10 ms CPU, 50 D1 queries, 50 sub-requests per run). Nightly 02:40 IST: rows older than the Apps Scripts keep.
@@ -421,7 +421,7 @@ async function retention(env) {
   if (cfg.stage?.resource) await del("stage", cfg.stage.resource, cfg.stage.main, 60);
   if (cfg.irrelevant?.resource) for (const ws of [cfg.irrelevant.main, "Not Interested", "Irrelevant", "Invalid"]) await del("irrelevant", cfg.irrelevant.resource, ws, 90);
   for (const [team, c] of Object.entries((await getState(env, "lsq_sheets"))?.v || {})) {
-    await del("lsq:" + team, c.resource, c.main, c.keep_days || 90);
+    if (c.keep_days !== 0) await del("lsq:" + team, c.resource, c.main, c.keep_days || 90);   // 0 = keep everything
     if (c.kind === "hp") {
       await del("lsq:" + team, c.resource, c.log || "Log", 7);   // trimLog
       try { res[`lsq:${team}:dupes`] = await hpDedupe(env, c); } catch (e) { res[`lsq:${team}:dupes`] = String(e.message).slice(0, 150); }
