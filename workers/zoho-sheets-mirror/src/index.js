@@ -3,7 +3,8 @@
 //
 //   Stage Changed (Version 2)   <- queue zoho_inbox in D1 lsq_inbox_2 (filled by Worker lsq-webhook-buffer-2), 17 columns
 //   Irrelevant/NI/Invalid       <- queue zoho_inbox in D1 lsq_inbox   (filled by Worker lsq-webhook-buffer),   13 columns + 3 tabs
-//   4 Followup / Discovery / Roadmap Created sheets <- POST /lsq/<team>/<key> (LeadSquared's 2nd webhook), queue `inbox` here
+//   5 Followup / Discovery / Roadmap Created sheets <- POST /lsq/<team>/<key> (LeadSquared's 2nd webhook), queue `inbox` here
+//   High priority Live Lead Transfers (Elite)     <- POST /lsq/hp/<key>, same queue; kind "hp" in state lsq_sheets (Sheet1 + Log)
 //
 // One cron (every minute) works one queue per minute in turn (stage, irrelevant, lsq), so each run stays small for the free
 // plan (10 ms CPU, 50 D1 queries, 50 sub-requests per run). Nightly 02:40 IST: rows older than the Apps Scripts keep.
@@ -109,7 +110,10 @@ async function csvTeamMap(env) {   // the Google roster the two Apps Scripts rea
   if (Object.keys(map).length) { await setState(env, "team_csv", map).run(); return map; }
   return st?.v || {};
 }
-async function zohoTeamMap(env) {   // the Zoho team_members_data_amit > Teamlist (the 4 Followup / Discovery / Roadmap sheets)
+// The Zoho team_members_data_amit > Teamlist: every live sheet's team / vertical (Amit, 15 Dec 2026). Its Teamlist tab is filled
+// by Zoho's own "Connect URLs" import of the published Google CSV. The last good list is kept in D1: a fetch that fails, comes
+// back empty, or has under 80% of the last good list's callers (an import gone wrong, the Google link closed) is not used.
+async function zohoTeamMap(env) {
   const st = await getState(env, "teamlist");
   if (st && Date.now() - st.at < 3600_000) return st.v;
   const map = {};
@@ -121,8 +125,15 @@ async function zohoTeamMap(env) {   // the Zoho team_members_data_amit > Teamlis
       map[caller.toLowerCase()] = { team: norm(r["Team Name"]), vertical: norm(r["Vertical"]) };
     }
   } catch (_) { /* keep the last good list */ }
-  if (Object.keys(map).length) { await setState(env, "teamlist", map).run(); return map; }
-  return st?.v || {};
+  const n = Object.keys(map).length, last = st?.v || {}, lastN = Object.keys(last).length;
+  if (n && n >= 0.8 * lastN) { await setState(env, "teamlist", map).run(); return map; }
+  if (n) await log(env, "teamlist", n, lastN, `Zoho Teamlist has ${n} callers, last good list ${lastN}: kept the last good list`);
+  if (st) await setState(env, "teamlist", last).run();   // check again in an hour, not every run
+  return last;
+}
+// Stage Changed (V2) and Irrelevant: state team_source = "zoho" (the Zoho Teamlist) or the Google CSV (until switched).
+async function bufferTeamMap(env) {
+  return (await getState(env, "team_source"))?.v === "zoho" ? zohoTeamMap(env) : csvTeamMap(env);
 }
 
 // ---------------------------------------------------------------- rows (ported 1:1 from the Apps Scripts)
@@ -177,6 +188,29 @@ function lsqRow(raw, at, om) {   // the 4 Followup / Discovery / Roadmap Apps Sc
   return [stamp(at), ddmmyyyy(at), val(after.ProspectID), lastName ? (firstName + " " + lastName).trim() : firstName,
     phoneVal(after.Phone), val(after.EmailAddress), owner, val(before.ProspectStage), val(after.ProspectStage),
     info.team, info.vertical, val(after.mx_Conversation_Summary)];
+}
+
+// High priority Live Lead Transfers (Elite Counsellors), its Apps Script (doPost): a lead goes to Sheet1 only when the
+// owner before or after is OWNER; every call is written to Log as INSERTED / IGNORED / ERROR with the raw payload.
+const HP_HEADERS = ["Timestamp", "Prospect ID", "First Name", "Email Address", "Phone Number", "Alternate Number (if any)",
+  "Campaign Name", "Enquired Course", "Source", "Contact Stage", "Lead Assigned to"];
+const HP_LOG_HEADERS = ["Time", "Status", "Raw Payload"];
+const norm_ = (v) => (v || "").toString().trim().replace(/\s+/g, " ").toLowerCase();
+function cleanPhone(n) {
+  if (!n) return ""; n = n.toString().trim();
+  if (n.includes("-")) n = n.split("-").pop();
+  n = n.replace(/\D/g, ""); return n.length > 10 ? n.slice(-10) : n;
+}
+function hpRow(raw, at, owner) {   // -> { row | null, log }
+  const rawText = String(raw || ""), t = stamp(at), logRow = (st) => [t, st, rawText.slice(0, 32000)];   // a Zoho cell holds 32,767 characters
+  if (!rawText.trim()) return { row: null, log: logRow("EMPTY") };
+  let data;
+  try { data = JSON.parse(rawText); } catch (e) { return { row: null, log: logRow("ERROR: " + e.message) }; }
+  const before = data.Before || {}, after = data.After || data || {};
+  if (!(norm_(after.OwnerIdName) === owner || norm_(before.OwnerIdName) === owner)) return { row: null, log: logRow("IGNORED") };
+  return { row: [t, after.ProspectID || "", after.FirstName || "", after.EmailAddress || "", cleanPhone(after.Phone), cleanPhone(after.Mobile),
+    after.mx_Campaign_Name || "", after.mx_Enquired_Course || "", after.Source || "", after.ProspectStage || "", after.OwnerIdName || ""],
+    log: logRow("INSERTED") };
 }
 
 // ---------------------------------------------------------------- Zoho
@@ -272,7 +306,7 @@ async function drainBuffer(env, sheet) {
   const { results } = await q.prepare("SELECT payload FROM zoho_inbox WHERE batch_id = ? ORDER BY id").bind(batchId).all();
   if (!results?.length) return { sheet, sent: 0 };
   try {
-    const om = await csvTeamMap(env), at = new Date();
+    const om = await bufferTeamMap(env), at = new Date();
     const built = results.map((r) => sheet === "stage" ? stageRow(r.payload, om, at) : irrRow(r.payload, om, at));
     const groups = {};
     if (sheet === "stage") groups[cfg.main] = built;
@@ -313,8 +347,14 @@ async function drainLsq(env) {
     const { results } = await env.DB.prepare("SELECT at, body FROM inbox WHERE batch_id = ? ORDER BY id").bind(batchId).all();
     if (!results?.length) { res[team] = 0; continue; }
     try {
-      om ||= await zohoTeamMap(env);
-      await appendRows(env, c.resource, c.main, LSQ_HEADERS, results.map((r) => lsqRow(r.body, new Date(r.at), om)), "Prospect ID");
+      if (c.kind === "hp") {
+        const built = results.map((r) => hpRow(r.body, new Date(r.at), norm_(c.owner || "amit ray")));
+        await appendRows(env, c.resource, c.main, HP_HEADERS, built.filter((b) => b.row).map((b) => b.row), "Prospect ID");
+        await appendRows(env, c.resource, c.log || "Log", HP_LOG_HEADERS, built.map((b) => b.log), "Time");
+      } else {
+        om ||= await zohoTeamMap(env);
+        await appendRows(env, c.resource, c.main, LSQ_HEADERS, results.map((r) => lsqRow(r.body, new Date(r.at), om)), "Prospect ID");
+      }
       await env.DB.prepare("DELETE FROM inbox WHERE batch_id = ?").bind(batchId).run();
       await log(env, "lsq:" + team, results.length, results.length);
       res[team] = results.length;
@@ -325,6 +365,24 @@ async function drainLsq(env) {
     }
   }
   return res;
+}
+
+// removeDuplicateProspects: one row per Prospect ID, the latest kept (rows are written in time order, so the last one)
+async function hpDedupe(env, c) {
+  const j = await zohoCall(env, c.resource, { method: "worksheet.records.fetch", worksheet_name: c.main, header_row: "1",
+    column_names: "Prospect ID" });
+  const last = {}, drop = [];
+  for (const r of j.records || []) {
+    const id = String(r["Prospect ID"] || "").trim(); if (!id) continue;
+    if (last[id]) drop.push(last[id]);
+    last[id] = r.row_index;
+  }
+  drop.sort((a, b) => b - a);   // bottom-up, so the row numbers still to delete do not move
+  for (let i = 0; i < drop.length; i += 100) {
+    await zohoCall(env, c.resource, { method: "worksheet.records.delete", worksheet_name: c.main, header_row: "1", delete_rows: "true",
+      row_array: "[" + drop.slice(i, i + 100).join(",") + "]" });
+  }
+  return drop.length;
 }
 
 // ---------------------------------------------------------------- nightly: rows older than the Apps Scripts keep
@@ -340,7 +398,13 @@ async function retention(env) {
   const cfg = (await getState(env, "config"))?.v || {};
   if (cfg.stage?.resource) await del("stage", cfg.stage.resource, cfg.stage.main, 60);
   if (cfg.irrelevant?.resource) for (const ws of [cfg.irrelevant.main, "Not Interested", "Irrelevant", "Invalid"]) await del("irrelevant", cfg.irrelevant.resource, ws, 90);
-  for (const [team, c] of Object.entries((await getState(env, "lsq_sheets"))?.v || {})) await del("lsq:" + team, c.resource, c.main, 90);
+  for (const [team, c] of Object.entries((await getState(env, "lsq_sheets"))?.v || {})) {
+    await del("lsq:" + team, c.resource, c.main, 90);
+    if (c.kind === "hp") {
+      await del("lsq:" + team, c.resource, c.log || "Log", 7);   // trimLog
+      try { res[`lsq:${team}:dupes`] = await hpDedupe(env, c); } catch (e) { res[`lsq:${team}:dupes`] = String(e.message).slice(0, 150); }
+    }
+  }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM log WHERE at < datetime('now', '-14 days')"),
     env.DB.prepare("DELETE FROM pending WHERE tries >= 99 AND at < ?").bind(Date.now() - 14 * 86400_000),
@@ -373,7 +437,7 @@ export default {
           (SELECT count(*) FROM pending WHERE tries >= 99) gave_up, (SELECT max(at) FROM log) last_run`).first();
         const qs = await Promise.all([env.Q_STAGE, env.Q_IRR].map((q) => q.prepare("SELECT count(*) n FROM zoho_inbox").first()));
         const errs = await env.DB.prepare("SELECT at, sheet, error FROM log WHERE error IS NOT NULL AND sheet <> 'retention' ORDER BY id DESC LIMIT 3").all();
-        return json({ ok: true, version: "4", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
+        return json({ ok: true, version: "5", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
           last_errors: errs.results });
       }
       const admin = await getAuth(env, "admin_key");

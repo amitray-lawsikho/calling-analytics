@@ -387,7 +387,7 @@ Deno.serve(async (req) => {
       return out({ ok: true });
     }
     if (req.method === "GET") return out({ ok: true, service: "zoho-sheets" });
-    if (action === "setup" || action === "check" || action === "topup") {
+    if (action === "setup" || action === "check" || action === "topup" || action === "copytab") {
       // the GitHub setup key, or this project's service key (its own env value, or one Auth's admin API accepts)
       let how = "";
       if (ZS_SETUP_TOKEN && tok === ZS_SETUP_TOKEN) how = "setup key";
@@ -402,6 +402,22 @@ Deno.serve(async (req) => {
         return out({ error: "unauthorized" }, 401);
       }
       if (action === "check") return out({ ok: true, how });
+      if (action === "copytab") {   // copy a block of Google values into a Zoho tab as they are (GitHub workflow; values, no formulas)
+        const b = await req.json();
+        if (!b.resource || !b.worksheet || !Array.isArray(b.rows)) return out({ error: "need resource, worksheet, rows" }, 400);
+        const names = ((await zohoCall(b.resource, { method: "worksheet.list" })).worksheet_names || []).map((w: any) => w.worksheet_name);
+        if (!names.includes(b.worksheet)) await zohoCall(b.resource, { method: "worksheet.insert", worksheet_name: b.worksheet });
+        if (b.clear) {
+          const ua = await zohoCall(b.resource, { method: "worksheet.usedarea", worksheet_name: b.worksheet });
+          const r = Number(ua.used_row_index ?? 0), c = Number(ua.used_column_index ?? 0);
+          if (r > 0 && c > 0) await zohoCall(b.resource, { method: "range.content.clear", worksheet_name: b.worksheet, start_row: "1",
+            start_column: "1", end_row: String(r), end_column: String(c) });
+        }
+        const cell = (v: unknown) => { const t = v === null || v === undefined ? "" : String(v); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+        if (b.rows.length) await zohoCall(b.resource, { method: "worksheet.csvdata.set", worksheet_name: b.worksheet,
+          row: String(b.start_row || 1), column: "1", data: b.rows.map((r: unknown[]) => r.map(cell).join(",")).join("\n") });
+        return out({ ok: true, worksheet: b.worksheet, rows: b.rows.length });
+      }
       if (action === "topup") {   // one-off gap fill from GitHub: rows read from the Google sheet, written as they are
         const b = await req.json();
         const c = (await config())[b.sheet];
