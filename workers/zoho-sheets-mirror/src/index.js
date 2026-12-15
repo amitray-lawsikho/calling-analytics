@@ -5,6 +5,7 @@
 //   Irrelevant/NI/Invalid       <- queue zoho_inbox in D1 lsq_inbox   (filled by Worker lsq-webhook-buffer),   13 columns + 3 tabs
 //   5 Followup / Discovery / Roadmap Created sheets <- POST /lsq/<team>/<key> (LeadSquared's 2nd webhook), queue `inbox` here
 //   High priority Live Lead Transfers (Elite)     <- POST /lsq/hp/<key>, same queue; kind "hp" in state lsq_sheets (Sheet1 + Log)
+//   Elite Live Follow Up Sheet                    <- POST /lsq/elite/<key>, same queue; kind "elite" (14 columns, keep_days 60)
 //
 // One cron (every minute) works one queue per minute in turn (stage, irrelevant, lsq), so each run stays small for the free
 // plan (10 ms CPU, 50 D1 queries, 50 sub-requests per run). Nightly 02:40 IST: rows older than the Apps Scripts keep.
@@ -213,6 +214,25 @@ function hpRow(raw, at, owner) {   // -> { row | null, log }
     log: logRow("INSERTED") };
 }
 
+// Elite Live Follow Up Sheet, its Apps Script (doPost): 14 columns into the first tab; blank fields trimmed only.
+const ELITE_HEADERS = ["Timestamp", "Prospect ID", "Name", "EmailAddress", "Phone", "Alternate_Phone_Number", "Source",
+  "Previous Contact Stage", "Current Contact Stage", "Phone call counter", "Last Called Date", "Stage Changed By", "Stage_Changed_On", "Comment"];
+function eliteRow(raw, at) {
+  const v = (x) => { if (x === null || x === undefined) return ""; const t = String(x).trim(); return t === "" || t.toLowerCase() === "null" ? "" : t; };
+  const ph = (x) => { const t = v(x); return t && t.includes("-") ? t.substring(t.lastIndexOf("-") + 1).trim() : t; };
+  let p;
+  try { p = JSON.parse(String(raw)); if (typeof p === "string") p = JSON.parse(p); }
+  catch (_) { return [stamp(at), "PARSE_FAIL", "", "", "", "", "", "", "", "", "", "", "", String(raw).slice(0, 32000)]; }
+  const before = p.Before || {}, after = p.After || {};
+  const counter = v(after.mx_Phone_call_counter);
+  let changedBy = v(after.ModifiedByName);
+  if (!changedBy || ["system", "admin"].includes(changedBy.toLowerCase())) changedBy = v(after.Owner_FullName);
+  let comment = v(after.mx_Followup_comments); if (!comment) comment = v(after.mx_Bot_Call_Comments);
+  return [stamp(at), v(after.ProspectID), v(after.FirstName), v(after.EmailAddress), ph(after.Phone), ph(after.Mobile), v(after.Source),
+    v(before.ProspectStage), v(after.ProspectStage), counter === "" ? 0 : counter, v(after.mx_Last_Call_new), changedBy,
+    v(after.ModifiedOn), comment];
+}
+
 // ---------------------------------------------------------------- Zoho
 async function accessToken(env) {
   const exp = Number(await getAuth(env, "access_expires") || 0), tok = await getAuth(env, "access_token");
@@ -351,6 +371,8 @@ async function drainLsq(env) {
         const built = results.map((r) => hpRow(r.body, new Date(r.at), norm_(c.owner || "amit ray")));
         await appendRows(env, c.resource, c.main, HP_HEADERS, built.filter((b) => b.row).map((b) => b.row), "Prospect ID");
         await appendRows(env, c.resource, c.log || "Log", HP_LOG_HEADERS, built.map((b) => b.log), "Time");
+      } else if (c.kind === "elite") {
+        await appendRows(env, c.resource, c.main, ELITE_HEADERS, results.map((r) => eliteRow(r.body, new Date(r.at))), "Prospect ID");
       } else {
         om ||= await zohoTeamMap(env);
         await appendRows(env, c.resource, c.main, LSQ_HEADERS, results.map((r) => lsqRow(r.body, new Date(r.at), om)), "Prospect ID");
@@ -399,7 +421,7 @@ async function retention(env) {
   if (cfg.stage?.resource) await del("stage", cfg.stage.resource, cfg.stage.main, 60);
   if (cfg.irrelevant?.resource) for (const ws of [cfg.irrelevant.main, "Not Interested", "Irrelevant", "Invalid"]) await del("irrelevant", cfg.irrelevant.resource, ws, 90);
   for (const [team, c] of Object.entries((await getState(env, "lsq_sheets"))?.v || {})) {
-    await del("lsq:" + team, c.resource, c.main, 90);
+    await del("lsq:" + team, c.resource, c.main, c.keep_days || 90);
     if (c.kind === "hp") {
       await del("lsq:" + team, c.resource, c.log || "Log", 7);   // trimLog
       try { res[`lsq:${team}:dupes`] = await hpDedupe(env, c); } catch (e) { res[`lsq:${team}:dupes`] = String(e.message).slice(0, 150); }
@@ -437,7 +459,7 @@ export default {
           (SELECT count(*) FROM pending WHERE tries >= 99) gave_up, (SELECT max(at) FROM log) last_run`).first();
         const qs = await Promise.all([env.Q_STAGE, env.Q_IRR].map((q) => q.prepare("SELECT count(*) n FROM zoho_inbox").first()));
         const errs = await env.DB.prepare("SELECT at, sheet, error FROM log WHERE error IS NOT NULL AND sheet <> 'retention' ORDER BY id DESC LIMIT 3").all();
-        return json({ ok: true, version: "5", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
+        return json({ ok: true, version: "6", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
           last_errors: errs.results });
       }
       const admin = await getAuth(env, "admin_key");

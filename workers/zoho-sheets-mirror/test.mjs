@@ -13,7 +13,7 @@ const db = mk(readFileSync("schema.sql", "utf8")), qs = mk(QS), qi = mk(QS);
 const env = { DB: d1(db), Q_STAGE: d1(qs), Q_IRR: d1(qi) };
 db.exec(`INSERT INTO auth VALUES ('admin_key','A',datetime('now')),('lsq_key','K',datetime('now')),('refresh_token','r',datetime('now')),('client_id','c',datetime('now')),('client_secret','s',datetime('now'));
 INSERT INTO state (k,v) VALUES ('config','{"stage":{"resource":"RS","main":"Sheet1"},"irrelevant":{"resource":"RI","main":"Combined Data"}}'),
- ('lsq_sheets','{"uzair":{"resource":"RU","main":"Combined Data"},"hp":{"resource":"RH","main":"Sheet1","kind":"hp","log":"Log","owner":"amit ray"}}'),('started','true');`);
+ ('lsq_sheets','{"uzair":{"resource":"RU","main":"Combined Data"},"elite":{"resource":"RE","main":"Sheet1","kind":"elite","keep_days":60},"hp":{"resource":"RH","main":"Sheet1","kind":"hp","log":"Log","owner":"amit ray"}}'),('started','true');`);
 const adds = []; let fail = 0;
 globalThis.fetch = async (url, o) => {
   if (String(url).includes("accounts.zoho")) return new Response(JSON.stringify({ access_token: "T", expires_in: 3600 }));
@@ -34,9 +34,10 @@ console.log("lsq webhook", (await call("/lsq/uzair/K", { method: "POST", body: p
   (await call("/lsq/uzair/bad", { method: "POST", body: "{}" })).status, (await call("/lsq/uzair/K")).status);
 const hpPay = (owner) => JSON.stringify({ Before: { OwnerIdName: "System" }, After: { ProspectID: "H1", FirstName: "C", Phone: "+91-9876543210", OwnerIdName: owner, ProspectStage: "New Lead" } });
 await call("/lsq/hp/K", { method: "POST", body: hpPay("Amit  Ray") }); await call("/lsq/hp/K", { method: "POST", body: hpPay("Someone") });
+await call("/lsq/elite/K", { method: "POST", body: JSON.stringify({ Before: { ProspectStage: "Re-enquired Lead" }, After: { ProspectID: "E1", Phone: "+91-9050149380", ModifiedByName: "System", Owner_FullName: "Piyush Singh", ProspectStage: "Follow Up For Closure", mx_Followup_comments: "call back" } }) });
 fail = 1;
 console.log("lsq", await (await call("/x?action=run&slot=lsq", { headers: { "x-zs-token": "A" } })).json());
-console.log("adds", JSON.stringify(adds.map(([r, w, d]) => [r, w, d.length, d[0]["Team"] ?? d[0]["Team Name"] ?? d[0]["Phone Number"] ?? d.map((x) => x.Status).join("/")])));
+console.log("adds", JSON.stringify(adds.map(([r, w, d]) => [r, w, d.length, d[0]["Team"] ?? d[0]["Team Name"] ?? d[0]["Phone Number"] ?? (d[0]["Stage Changed By"] && [d[0]["Stage Changed By"], d[0]["Phone"], d[0]["Phone call counter"], d[0]["Comment"]].join("|")) ?? d.map((x) => x.Status).join("/")])));
 console.log("queues left", qs.prepare("select count(*) n from zoho_inbox").get().n, qi.prepare("select count(*) n from zoho_inbox").get().n,
   "inbox", db.prepare("select count(*) n from inbox").get().n, "pending", db.prepare("select count(*) n from pending").get().n);
 console.log("health", await (await call("/health")).json());
