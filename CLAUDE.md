@@ -57,6 +57,8 @@ manual calls and LSQ stage changes. Rules: [docs/definitions.md](docs/definition
   before or after is Amit Ray go to Sheet1, every call to Log; nightly one row per Prospect ID, Sheet1 90 days, Log 7 days;
   Base Data / MIS Report rebuilt as formulas). Team / vertical: the Zoho team_members_data_amit › Teamlist (filled by Zoho's
   Connect URLs import of the published Google CSV); the Worker keeps the last good list in D1 and ignores a list under 80% of it.
+  Elite Live Follow Up Sheet (`/lsq/elite/<key>`, kind `elite`, Zoho copy in Elite Trainee Counselled - Follow Up; 14 columns
+  like its Apps Script; no retention, Google keeps every row; BASE DATA / MIS / Pivot Table 3 / FLP tabs rebuilt as formulas).
   Stage V2 / Irrelevant switch to it with D1 state `team_source` = "zoho". One-off Google→Zoho tab copies: workflow
   `zoho_copy_tabs.yml` (daily_sales_scheduled_automation) → edge function `zoho-sheets?action=copytab`.
 
