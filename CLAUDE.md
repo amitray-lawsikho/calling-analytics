@@ -52,6 +52,13 @@ manual calls and LSQ stage changes. Rules: [docs/definitions.md](docs/definition
   minute by pg_cron `zoho-lsq-drain` to Combined Data (team / vertical from the Zoho team_members_data_amit > Teamlist); their Apps
   Script webhooks stay. Nightly `zoho-sheets-retention` drops old rows (Stage V2 60 days, the rest 90). Zoho can refuse an add with
   "too many people are working on this spreadsheet" and still apply it later, so a refused add is never resent at once (`zoho.pending`).
+  15 Dec 2026 (Amit): Team Indore Office (`/lsq/indore/<key>`, Zoho copy in Team performance & Reports › Team Indore Office
+  Performance) and High priority Live Lead Transfers (Elite Counsellors) (`/lsq/hp/<key>`, kind `hp`: only leads whose owner
+  before or after is Amit Ray go to Sheet1, every call to Log; nightly one row per Prospect ID, Sheet1 90 days, Log 7 days;
+  Base Data / MIS Report rebuilt as formulas). Team / vertical: the Zoho team_members_data_amit › Teamlist (filled by Zoho's
+  Connect URLs import of the published Google CSV); the Worker keeps the last good list in D1 and ignores a list under 80% of it.
+  Stage V2 / Irrelevant switch to it with D1 state `team_source` = "zoho". One-off Google→Zoho tab copies: workflow
+  `zoho_copy_tabs.yml` (daily_sales_scheduled_automation) → edge function `zoho-sheets?action=copytab`.
 
 ## Rules
 - Update button (Amit, 25 Nov 2026): only Calling admins (`portal.can_admin('calling')`; button shown via `ca_can_update`); `request_refresh` refuses while a refresh is running ('already_running') and within an hour
