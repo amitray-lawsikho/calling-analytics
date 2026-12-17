@@ -233,6 +233,20 @@ function eliteRow(raw, at) {
     v(after.ModifiedOn), comment];
 }
 
+// A read key is good when its SHA-256 is in state read_keys, or when it is a service key of one of our Supabase projects
+// (state read_projects): the dashboards' jobs already hold that key as a secret, so no new secret is needed anywhere.
+// Supabase itself checks the key (its admin API answers only to a service key); a good one is remembered by its hash.
+async function readKeyOk(env, k, h) {
+  const st = (await getState(env, "read_keys"))?.v || [];
+  if (st.includes(h)) return true;
+  for (const base of (await getState(env, "read_projects"))?.v || []) {
+    const r = await fetch(`${base}/auth/v1/admin/users?per_page=1`, { headers: { apikey: k, Authorization: "Bearer " + k } });
+    await r.body?.cancel();
+    if (r.ok) { await setState(env, "read_keys", [...st, h].slice(-20)).run(); return true; }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------- Zoho
 async function accessToken(env) {
   const exp = Number(await getAuth(env, "access_expires") || 0), tok = await getAuth(env, "access_token");
@@ -444,7 +458,7 @@ export default {
     try {
       // Zoho read gateway (Amit, 17 Dec 2026: the dashboards move from Google to Zoho): GET /read/<name>.csv[?k=<key>] returns
       // one Zoho tab as CSV, as the tab shows it (like Google's published CSV). Names and tabs are in D1 state read_sources
-      // ({name: {resource, worksheet, public}}); a tab with customer data needs a key whose SHA-256 is in state read_keys.
+      // ({name: {resource, worksheet, public}}); a tab with customer data needs a key (?k= or header x-read-key): see readKeyOk.
       // Zoho's file is passed straight through (no parsing here), so a big tab costs the Worker almost no CPU time.
       if (seg[0] === "read" && req.method === "GET") {
         const name = String(seg[1] || "").replace(/\.csv$/i, "");
@@ -454,7 +468,7 @@ export default {
           const k = u.searchParams.get("k") || req.headers.get("x-read-key") || "";
           const h = k ? [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(k)))]
             .map((b) => b.toString(16).padStart(2, "0")).join("") : "";
-          if (!h || !((await getState(env, "read_keys"))?.v || []).includes(h)) return json({ error: "unauthorized" }, 401);
+          if (!h || !(await readKeyOk(env, k, h))) return json({ error: "unauthorized" }, 401);
         }
         const q = new URLSearchParams({ method: "workbook.download", format: "csv", worksheet_name: src.worksheet });
         for (let a = 1; a <= 3; a++) {
