@@ -442,6 +442,32 @@ export default {
     const u = new URL(req.url);
     const seg = u.pathname.split("/").filter(Boolean);
     try {
+      // Zoho read gateway (Amit, 17 Dec 2026: the dashboards move from Google to Zoho): GET /read/<name>.csv[?k=<key>] returns
+      // one Zoho tab as CSV, as the tab shows it (like Google's published CSV). Names and tabs are in D1 state read_sources
+      // ({name: {resource, worksheet, public}}); a tab with customer data needs a key whose SHA-256 is in state read_keys.
+      // Zoho's file is passed straight through (no parsing here), so a big tab costs the Worker almost no CPU time.
+      if (seg[0] === "read" && req.method === "GET") {
+        const name = String(seg[1] || "").replace(/\.csv$/i, "");
+        const src = ((await getState(env, "read_sources"))?.v || {})[name];
+        if (!src) return json({ error: "unknown sheet" }, 404);
+        if (!src.public) {
+          const k = u.searchParams.get("k") || req.headers.get("x-read-key") || "";
+          const h = k ? [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(k)))]
+            .map((b) => b.toString(16).padStart(2, "0")).join("") : "";
+          if (!h || !((await getState(env, "read_keys"))?.v || []).includes(h)) return json({ error: "unauthorized" }, 401);
+        }
+        const q = new URLSearchParams({ method: "workbook.download", format: "csv", worksheet_name: src.worksheet });
+        for (let a = 1; a <= 3; a++) {
+          const r = await fetch(`${SHEET_API}download/${src.resource}?${q}`, { method: "POST",
+            headers: { Authorization: "Zoho-oauthtoken " + await accessToken(env) } });
+          const ct = r.headers.get("content-type") || "";
+          if (r.ok && !/json/i.test(ct)) return new Response(r.body, { headers: { "content-type": "text/csv; charset=utf-8",
+            "cache-control": "no-store", "x-zoho-sheet": name } });
+          const t = await r.text();
+          if (a === 3 || !(r.status === 429 || r.status >= 500)) return json({ error: `Zoho ${r.status}: ${t.slice(0, 200)}` }, 502);
+          await new Promise((s) => setTimeout(s, 1500 * a));
+        }
+      }
       // LeadSquared's 2nd webhook: /lsq/<team>/<key>. LSQ drops any ?query, so the key is in the path; LSQ probes with GET first.
       if (seg[0] === "lsq") {
         if (req.method !== "POST") return json({ ok: true, service: "zoho-sheets-mirror lsq" });
@@ -459,7 +485,7 @@ export default {
           (SELECT count(*) FROM pending WHERE tries >= 99) gave_up, (SELECT max(at) FROM log) last_run`).first();
         const qs = await Promise.all([env.Q_STAGE, env.Q_IRR].map((q) => q.prepare("SELECT count(*) n FROM zoho_inbox").first()));
         const errs = await env.DB.prepare("SELECT at, sheet, error FROM log WHERE error IS NOT NULL AND sheet <> 'retention' ORDER BY id DESC LIMIT 3").all();
-        return json({ ok: true, version: "6", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
+        return json({ ok: true, version: "7", ...c, budget: (await getState(env, "budget"))?.v || null, stage_queue: qs[0]?.n, irrelevant_queue: qs[1]?.n, started: (await getState(env, "started"))?.v || false,
           last_errors: errs.results });
       }
       const admin = await getAuth(env, "admin_key");
