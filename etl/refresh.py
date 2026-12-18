@@ -159,9 +159,13 @@ def main(argv: list[str] | None = None) -> int:
         store.rpc("ca_sync_ids", {"p_table": "manual_calls", "p_from": calls_from.isoformat(), "p_ids": list(now_ids)})
         store.upsert("manual_calls", [r for r in man if r["id"] not in before], "id", ignore_existing=True)
         stg = S.stage_rows(S.read_csv(C.STAGE_CSV_URL, dtype=str), keep_from)
-        before = stored("stage_changes")
-        store.rpc("ca_sync_ids", {"p_table": "stage_changes", "p_from": keep_from.isoformat(), "p_ids": [r["id"] for r in stg]})
-        new_stage = [r for r in stg if r["id"] not in before]
+        if not stg:
+            raise RuntimeError("Stage Changed sheet came back empty; stage changes left as they are")
+        # the Zoho copy keeps 60 days, Calling keeps 90: only days the sheet still covers are synced, older ones stay as they are
+        stage_from = max([keep_from] + ([min(date.fromisoformat(r["date"]) for r in stg) + timedelta(days=1)] if stg else []))
+        before = stored("stage_changes", stage_from)
+        store.rpc("ca_sync_ids", {"p_table": "stage_changes", "p_from": stage_from.isoformat(), "p_ids": [r["id"] for r in stg]})
+        new_stage = [r for r in stg if r["id"] not in before and r["date"] >= stage_from.isoformat()]
         store.upsert("stage_changes", new_stage, "id", ignore_existing=True)
         detail.update({"manual_rows": len(man), "stage_rows": len(stg), "stage_new": len(new_stage)})
 

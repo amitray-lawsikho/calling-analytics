@@ -167,3 +167,21 @@ def test_update_button_admins_only():
     root = pathlib.Path(__file__).resolve().parents[1]
     assert '<button id="update" class="btn primary block" hidden>' in root.joinpath("web", "index.html").read_text()
     assert 'sb.rpc("ca_can_update")' in root.joinpath("web", "app.js").read_text()
+
+
+def test_stage_and_team_from_zoho():
+    """Amit, 17 Dec 2026: team list and Stage Changed V2 come from Zoho; Zoho date text gives the same ids as Google's."""
+    import pathlib
+    from etl import config as C
+    assert C.TEAM_CSV_URL == C.ZOHO_READ + "teamlist.csv" and C.STAGE_CSV_URL == C.ZOHO_READ + "stage_v2.csv"
+    assert "docs.google.com" not in C.TEAM_CSV_URL + C.STAGE_CSV_URL
+    base = {"ProspectID": "p", "FirstName": "A", "EmailAddress": "e", "Phone": "9876543210", "Old_Contact_Stage": "x",
+            "New_Contact_Stage": "Roadmap Done", "Stage Changed By": "Asha"}
+    g = stage_rows(pd.DataFrame([{**base, "Timestamp": "25/10/2026 21:54:10", "Stage_Changed_On": "2026-10-25 16:23:45",
+                                  "BotComment": "c"}]), date(2026, 8, 1))
+    z = stage_rows(pd.DataFrame([{**base, "Timestamp": "25/10/2026 9:54:10 PM", "Stage_Changed_On": "25/10/2026 4:23:45 PM",
+                                  "Comments": "c"}]), date(2026, 8, 1))
+    assert g[0]["id"] == z[0]["id"] and z[0]["date"] == "2026-10-25" and z[0]["comment"] == "c"
+    src = pathlib.Path(__file__).resolve().parents[1].joinpath("etl", "refresh.py").read_text()
+    assert 'stored("stage_changes", stage_from)' in src and '"p_from": stage_from.isoformat()' in src
+    assert "came back empty" in src

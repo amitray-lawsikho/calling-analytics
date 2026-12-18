@@ -5,7 +5,9 @@ manual calls and LSQ stage changes. Rules: [docs/definitions.md](docs/definition
 
 ## How it runs
 - `etl/refresh.py`: incremental reads of the dialler APIs (watermark = last stored call − 30 min, duplicates dropped by id),
-  manual-calls and stage-change sheets, team sheet -> Supabase project "Sales Analytics Dashboard" (`ybkldfcilvibryoxcuvq`,
+  manual-calls sheet (Google), stage-change sheet and team list (Zoho copies through the zoho-sheets-mirror read gateway
+  `/read/stage_v2.csv` with header x-read-key = SUPABASE_SERVICE_KEY, `/read/teamlist.csv`; Amit 17 Dec 2026; the Zoho Stage V2 keeps
+  60 days, so only the days it covers are synced and older stage_changes stay) -> Supabase project "Sales Analytics Dashboard" (`ybkldfcilvibryoxcuvq`,
   shared with the old Streamlit sign-ins). Then it rebuilds `agent_day` (one row per caller per day) and `stage_day`.
   `--backfill true` copied the BigQuery history once; BigQuery is not used otherwise.
 - `.github/workflows/refresh.yml`: workflow_dispatch only; Supabase pg_cron job `calling-refresh-2300` (once a day, 23:00 IST) and the Update button start it

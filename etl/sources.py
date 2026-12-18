@@ -16,7 +16,11 @@ from etl.rules import IST, UTC, STAGE_DEDUP, acefone_row, clean_phone, hid, mcub
 
 
 def read_csv(url: str, **kw) -> pd.DataFrame:
-    r = requests.get(url, timeout=120)
+    """A CSV by link. Zoho read-gateway links that need a key get this project's service key in x-read-key (never logged)."""
+    headers = {}
+    if url.startswith(C.ZOHO_READ) and os.environ.get("SUPABASE_SERVICE_KEY"):
+        headers["x-read-key"] = os.environ["SUPABASE_SERVICE_KEY"]
+    r = requests.get(url, headers=headers, timeout=180)
     r.raise_for_status()
     return pd.read_csv(io.StringIO(r.content.decode("utf-8")), **kw)
 
@@ -205,9 +209,37 @@ def manual_rows(df: pd.DataFrame, keep_from: date, today: date) -> list[dict]:
 
 # ---------------------------------------------------------------- LSQ stage changes sheet (legacy/stage_changed_truncate.py)
 
+def _sheet_time(v):
+    """Sheet timestamp text (Google "25/10/2026 12:00:00" or Zoho "25/10/2026 9:54:10 AM") -> datetime, else NaT."""
+    t = str(v).strip() if v is not None and not (isinstance(v, float) and pd.isna(v)) else ""
+    for f in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %I:%M:%S %p", "%d/%m/%Y %H:%M"):
+        try:
+            return datetime.strptime(t, f)
+        except ValueError:
+            pass
+    return pd.NaT
+
+
+def _changed_on(v):
+    """LSQ Stage_Changed_On as Google keeps it ("YYYY-MM-DD HH:MM:SS"); a Zoho display text is turned back into that."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return v
+    t = str(v).strip()
+    for f in ("%d/%m/%Y %I:%M:%S %p", "%d/%m/%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(t, f).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            pass
+    return t
+
+
 def stage_rows(df: pd.DataFrame, keep_from: date) -> list[dict]:
     df = df.copy()
-    df["Timestamp"] = pd.to_datetime(df["Timestamp"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+    df["Timestamp"] = pd.to_datetime(df["Timestamp"].map(_sheet_time), errors="coerce")
+    if "Stage_Changed_On" in df.columns:          # Zoho shows "19/10/2026 4:23:45 AM", Google "2026-10-19 04:23:45": ids hash the Google text
+        df["Stage_Changed_On"] = df["Stage_Changed_On"].map(_changed_on)
+    if "BotComment" not in df.columns and "Comments" in df.columns:   # the Zoho copy names it Comments
+        df = df.rename(columns={"Comments": "BotComment"})
     df["Timestamp"] = df["Timestamp"].dt.tz_localize(IST, ambiguous="NaT", nonexistent="NaT")
     df = df.dropna(subset=["Timestamp"])
     keys = [k for k in STAGE_DEDUP if k in df.columns]
