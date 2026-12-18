@@ -164,6 +164,60 @@ async function accessToken() {
             on conflict (k) do update set v = excluded.v, updated_at = now()`;
   return j.access_token as string;
 }
+// WorkDrive (Amit, 18 Dec 2026: report uploads into the Amit folders): its own grant (wd_refresh_token, WorkDrive scopes)
+const WD = "https://www.zohoapis.in/workdrive/api/v1/";
+async function wdToken() {
+  const exp = Number(await getAuth("wd_access_expires") || 0), tok = await getAuth("wd_access_token");
+  if (tok && Date.now() < exp - 120_000) return tok;
+  const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: await getAuth("wd_refresh_token"),
+    client_id: await getAuth("client_id"), client_secret: await getAuth("client_secret") });
+  const j = await (await fetch(ACCOUNTS, { method: "POST", body })).json();
+  if (!j.access_token) throw new Error("Zoho WorkDrive sign-in failed: " + (j.error || "no token"));
+  await sql`insert into zoho.auth (k, v) values ('wd_access_token', ${j.access_token}), ('wd_access_expires', ${String(Date.now() + (j.expires_in || 3600) * 1000)})
+            on conflict (k) do update set v = excluded.v, updated_at = now()`;
+  return j.access_token as string;
+}
+async function wd(path: string, init: RequestInit = {}) {
+  const r = await fetch(WD + path, { ...init, headers: { Accept: "application/vnd.api+json", Authorization: "Zoho-oauthtoken " + await wdToken(),
+    ...(init.headers || {}) } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`WorkDrive ${r.status}: ${JSON.stringify(j).slice(0, 200)}`);
+  return j;
+}
+async function wdChildren(folder: string) {
+  const all: any[] = [];
+  for (let off = 0; off < 2000; off += 50) {
+    const j = await wd(`files/${folder}/files?page%5Blimit%5D=50&page%5Boffset%5D=${off}`);
+    const d = (j.data || []).map((f: any) => ({ id: f.id, name: f.attributes?.name, type: f.attributes?.type,
+      is_folder: !!f.attributes?.is_folder, modified: f.attributes?.modified_time, link: f.attributes?.permalink }));
+    all.push(...d);
+    if (d.length < 50) break;
+  }
+  return all;
+}
+async function wdFolder(parent: string, name: string) {   // a subfolder by name, made on first use
+  const hit = (await wdChildren(parent)).find((f) => f.is_folder && f.name === name);
+  if (hit) return hit.id as string;
+  const j = await wd("files", { method: "POST", headers: { "Content-Type": "application/vnd.api+json" },
+    body: JSON.stringify({ data: { attributes: { name, parent_id: parent }, type: "files" } }) });
+  return j.data.id as string;
+}
+const stem = (n: string) => String(n || "").replace(/\.(xlsx|pdf|csv|docx|zsheet)$/i, "").trim().toLowerCase();
+async function wdUpload(parent: string, name: string, data: Uint8Array) {
+  // same name again = the earlier copy is replaced (WorkDrive may keep an uploaded xlsx under its name without ".xlsx")
+  const before = (await wdChildren(parent)).filter((f) => !f.is_folder && stem(f.name) === stem(name));
+  const fd = new FormData();
+  fd.append("content", new Blob([data]), name);
+  const q = new URLSearchParams({ filename: name, parent_id: parent, "override-name-exist": "true" });
+  const j = await wd("upload?" + q, { method: "POST", body: fd });
+  const a = j.data?.[0]?.attributes || {};
+  const id = a.resource_id || a.resourceId || "";
+  for (const f of before) if (f.id !== id) {   // an older copy under another spelling of the name goes to the trash
+    await wd(`files/${f.id}`, { method: "PATCH", headers: { "Content-Type": "application/vnd.api+json" },
+      body: JSON.stringify({ data: { attributes: { status: "51" }, type: "files" } }) }).catch(() => null);
+  }
+  return { id, name: a.FileName || name, link: a.Permalink || a.permalink || (id ? `https://workdrive.zoho.in/file/${id}` : "") };
+}
 async function zohoCall(resource: string, params: Record<string, string>, tries = 4) {
   let last = "";
   for (let i = 0; i < tries; i++) {
@@ -387,7 +441,7 @@ Deno.serve(async (req) => {
       return out({ ok: true });
     }
     if (req.method === "GET") return out({ ok: true, service: "zoho-sheets" });
-    if (action === "setup" || action === "check" || action === "topup" || action === "copytab") {
+    if (action === "setup" || action === "check" || action === "topup" || action === "copytab" || action === "upload" || action === "wdlist") {
       // the GitHub setup key, or this project's service key (its own env value, or one Auth's admin API accepts)
       let how = "";
       if (ZS_SETUP_TOKEN && tok === ZS_SETUP_TOKEN) how = "setup key";
@@ -402,6 +456,15 @@ Deno.serve(async (req) => {
         return out({ error: "unauthorized" }, 401);
       }
       if (action === "check") return out({ ok: true, how });
+      if (action === "wdlist") return out({ ok: true, items: await wdChildren(u.searchParams.get("folder") || "") });
+      if (action === "upload") {   // a report file into a WorkDrive folder (GitHub daily reports): body = the file's bytes
+        const parent = u.searchParams.get("folder") || "", name = u.searchParams.get("name") || "", sub = u.searchParams.get("sub") || "";
+        if (!parent || !name) return out({ error: "need folder and name" }, 400);
+        const data = new Uint8Array(await req.arrayBuffer());
+        if (!data.length) return out({ error: "empty file" }, 400);
+        const target = sub ? await wdFolder(parent, sub) : parent;
+        return out({ ok: true, folder: target, ...(await wdUpload(target, name, data)) });
+      }
       if (action === "copytab") {   // copy a block of Google values into a Zoho tab as they are (GitHub workflow; values, no formulas)
         const b = await req.json();
         if (!b.resource || !b.worksheet || !Array.isArray(b.rows)) return out({ error: "need resource, worksheet, rows" }, 400);
